@@ -3,7 +3,11 @@
 #include "unary.cuh"
 #include "vecdotq.cuh"
 
+#include <algorithm>
 #include <cstdint>
+#include <cstdio>
+#include <cstring>
+#include <vector>
 
 typedef float (*vec_dot_q_cuda_t)(const void * __restrict__ vbq, const block_q8_1 * __restrict__ bq8_1, const int & kbx, const int & iqs);
 
@@ -477,6 +481,152 @@ static constexpr __host__ __device__ int calc_rows_per_block(int ncols_dst, int 
     return 1;
 }
 
+// debug: Q4_K weight-decode-reuse experiment (GGML_MMVQ_Q4K_DECODE_ONCE).
+// vec_dot_q4_K_q8_1() recomputes the weight-only preamble (int quant pairs,
+// packed 6-bit scale/min nibbles, dm) on every call even though it depends
+// only on (row, kbx, iqs), not on the destination column. Splitting it into
+// a decode (weight-only) + dot (activation-only) pair lets a caller hoist
+// the decode out of the per-column loop. Microbenchmarked bit-exact vs the
+// original (max|diff|=0) with a 1.23-1.31x kernel-level speedup at
+// ncols_dst=3,4; see bench-decode-reuse-mmvq.cu / mtp-batch-invariance-report.md.
+struct Q4KWeightDecoded {
+    int v[2];
+    uint16_t aux[2];
+    int bq8_offset;
+    half2 dm;
+};
+
+static __device__ __forceinline__ Q4KWeightDecoded q4k_decode_weight(
+        const block_q4_K * __restrict__ bq4_K, const int & iqs) {
+    Q4KWeightDecoded r;
+    r.bq8_offset = QR4_K * ((iqs/2) / (QI8_1/2));
+
+    const int * q4 = (const int *)(bq4_K->qs + 16 * r.bq8_offset + 4 * ((iqs/2)%4));
+    r.v[0] = q4[0];
+    r.v[1] = q4[4];
+
+    const uint16_t * scales = (const uint16_t *)bq4_K->scales;
+    const int j = r.bq8_offset/2;
+    if (j < 2) {
+        r.aux[0] = scales[j+0] & 0x3f3f;
+        r.aux[1] = scales[j+2] & 0x3f3f;
+    } else {
+        r.aux[0] = ((scales[j+2] >> 0) & 0x0f0f) | ((scales[j-2] & 0xc0c0) >> 2);
+        r.aux[1] = ((scales[j+2] >> 4) & 0x0f0f) | ((scales[j-0] & 0xc0c0) >> 2);
+    }
+    r.dm = bq4_K->dm;
+    return r;
+}
+
+static __device__ __forceinline__ float q4k_dot_column(
+        const Q4KWeightDecoded & wd, const block_q8_1 * __restrict__ bq8_1, const int & iqs) {
+    int u[2*QR4_K];
+    float d8[QR4_K];
+#pragma unroll
+    for (int i = 0; i < QR4_K; ++i) {
+        const block_q8_1 * bq8i = bq8_1 + wd.bq8_offset + i;
+        d8[i] = __low2float(bq8i->ds);
+        const int * q8 = (const int *)bq8i->qs + ((iqs/2)%4);
+        u[2*i+0] = q8[0];
+        u[2*i+1] = q8[4];
+    }
+    const uint8_t * sc = (const uint8_t *) wd.aux;
+    const uint8_t * m  = sc + 2;
+    return vec_dot_q4_K_q8_1_impl_vmmq(wd.v, u, sc, m, wd.dm, d8);
+}
+
+// debug: Q4_K-specialized counterpart of mul_mat_vec_q<GGML_TYPE_Q4_K, ncols_dst, false, false>.
+// Same launch bounds / rows_per_cuda_block / shared-memory reduction topology
+// (bit-exact with the generic kernel by construction, verified via
+// bench-decode-reuse-mmvq.cu), only the inner loop is restructured so the
+// weight decode happens once per (row, kbx) and is reused across all
+// ncols_dst columns, instead of being repeated per (row, kbx, column).
+// ids/fusion are unsupported (not needed for the MTP verification batch path).
+template <int ncols_dst>
+__launch_bounds__(calc_nwarps(GGML_TYPE_Q4_K, ncols_dst, get_device_table_id())*ggml_cuda_get_physical_warp_size(), 1)
+static __global__ void mul_mat_vec_q4_K_decode_once(
+        const void * vx_ptr, const void * vy_ptr, float * dst_ptr,
+        const uint32_t ncols_x, const uint3 nchannels_y, const uint32_t stride_row_x, const uint32_t stride_col_y,
+        const uint32_t stride_col_dst, const uint3 channel_ratio, const uint32_t stride_channel_x,
+        const uint32_t stride_channel_y, const uint32_t stride_channel_dst, const uint3 sample_ratio,
+        const uint32_t stride_sample_x, const uint32_t stride_sample_y, const uint32_t stride_sample_dst) {
+
+    constexpr int qk  = QK_K;
+    constexpr int qi  = QI4_K;
+    constexpr int vdr = VDR_Q4_K_Q8_1_MMVQ;
+    constexpr mmvq_parameter_table_id table_id = get_device_table_id();
+    constexpr int nwarps               = calc_nwarps(GGML_TYPE_Q4_K, ncols_dst, table_id);
+    constexpr int rows_per_cuda_block  = calc_rows_per_block(ncols_dst, table_id, /*small_k=*/false, nwarps);
+    constexpr int warp_size            = ggml_cuda_get_physical_warp_size();
+
+    const block_q4_K * GGML_CUDA_RESTRICT vx  = (const block_q4_K *) vx_ptr;
+    const block_q8_1 * GGML_CUDA_RESTRICT vy  = (const block_q8_1 *) vy_ptr;
+    float             * GGML_CUDA_RESTRICT dst = dst_ptr;
+
+    const int tid  = warp_size*threadIdx.y + threadIdx.x;
+    const int row0 = rows_per_cuda_block*blockIdx.x;
+    const int blocks_per_row_x = ncols_x / qk;
+    constexpr int blocks_per_iter = vdr * nwarps*warp_size / qi;
+
+    const uint32_t channel_dst = blockIdx.y;
+    const uint32_t channel_x   = fastdiv(channel_dst, channel_ratio);
+    const uint32_t channel_y   = channel_dst;
+    const uint32_t sample_dst  = blockIdx.z;
+    const uint32_t sample_x    = fastdiv(sample_dst, sample_ratio);
+    const uint32_t sample_y    = sample_dst;
+
+    float tmp[ncols_dst][rows_per_cuda_block] = {{0.0f}};
+
+    const block_q8_1 * y = vy + sample_y*stride_sample_y + channel_y*stride_channel_y;
+    const int kbx_offset = sample_x*stride_sample_x + channel_x*stride_channel_x + row0*stride_row_x;
+
+    for (int kbx = tid / (qi/vdr); kbx < blocks_per_row_x; kbx += blocks_per_iter) {
+        const int kby = kbx * (qk/QK8_1);
+        const int kqs = vdr * (tid % (qi/vdr));
+
+#pragma unroll
+        for (int i = 0; i < rows_per_cuda_block; ++i) {
+            const Q4KWeightDecoded wd = q4k_decode_weight(vx + kbx_offset + i*stride_row_x + kbx, kqs);
+#pragma unroll
+            for (int j = 0; j < ncols_dst; ++j) {
+                tmp[j][i] += q4k_dot_column(wd, &y[j*stride_col_y + kby], kqs);
+            }
+        }
+    }
+
+    __shared__ float tmp_shared[nwarps-1 > 0 ? nwarps-1 : 1][ncols_dst][rows_per_cuda_block][warp_size];
+    if (threadIdx.y > 0) {
+#pragma unroll
+        for (int j = 0; j < ncols_dst; ++j) {
+#pragma unroll
+            for (int i = 0; i < rows_per_cuda_block; ++i) {
+                tmp_shared[threadIdx.y-1][j][i][threadIdx.x] = tmp[j][i];
+            }
+        }
+    }
+    __syncthreads();
+    if (threadIdx.y > 0) {
+        return;
+    }
+
+    dst += sample_dst*stride_sample_dst + channel_dst*stride_channel_dst + row0;
+
+#pragma unroll
+    for (int j = 0; j < ncols_dst; ++j) {
+#pragma unroll
+        for (int i = 0; i < rows_per_cuda_block; ++i) {
+#pragma unroll
+            for (int l = 0; l < nwarps-1; ++l) {
+                tmp[j][i] += tmp_shared[l][j][i][threadIdx.x];
+            }
+            tmp[j][i] = warp_reduce_sum<warp_size>(tmp[j][i]);
+            if (threadIdx.x == i && (rows_per_cuda_block == 1 || uint32_t(row0 + i) < stride_col_dst)) {
+                dst[j*stride_col_dst + i] = tmp[j][i];
+            }
+        }
+    }
+}
+
 template <ggml_type type, int ncols_dst, bool has_fusion, bool small_k = false>
 __launch_bounds__(calc_nwarps(type, ncols_dst, get_device_table_id())*ggml_cuda_get_physical_warp_size(), 1)
 static __global__ void mul_mat_vec_q(
@@ -485,7 +635,14 @@ static __global__ void mul_mat_vec_q(
         const uint32_t stride_col_dst, const uint3 channel_ratio, const uint32_t stride_channel_x,
         const uint32_t stride_channel_y, const uint32_t stride_channel_dst, const uint3 sample_ratio,
         const uint32_t stride_sample_x, const uint32_t stride_sample_y, const uint32_t stride_sample_dst,
-        const uint32_t ids_stride) {
+        const uint32_t ids_stride,
+        // debug: canonical fixed-tile dispatch. ncols_dst_total is the REAL
+        // batch size; ncols_dst (template param) is a fixed tile width (e.g.
+        // 4). blockIdx.z is repurposed to encode (sample_dst, tile-group) so
+        // one launch covers ceil(ncols_dst_total/ncols_dst) column-groups,
+        // each using the exact same compiled kernel / nwarps / reduction
+        // topology - no per-batch-size kernel/launch-count variation.
+        const uint32_t ncols_dst_total) {
     const void    * GGML_CUDA_RESTRICT vx  = vx_ptr;
     const void    * GGML_CUDA_RESTRICT vy  = vy_ptr;
     const int32_t * GGML_CUDA_RESTRICT ids = ids_ptr;
@@ -515,7 +672,15 @@ static __global__ void mul_mat_vec_q(
     ggml_cuda_pdl_sync();
     channel_x  = ncols_dst == 1 && ids ? ids[channel_dst]                     : fastdiv(channel_dst, channel_ratio);
     channel_y  = ncols_dst == 1 && ids ? fastmodulo(channel_dst, nchannels_y) : channel_dst;
-    sample_dst = blockIdx.z;
+
+    // debug: recover (sample_dst, column-group) from the repurposed blockIdx.z.
+    // ngroups==1 (the default when ncols_dst_total==ncols_dst) makes this an
+    // exact no-op: group=0, col0=0, matching the original `sample_dst = blockIdx.z`.
+    const uint32_t ngroups = (ncols_dst_total + ncols_dst - 1) / ncols_dst;
+    const uint32_t group   = blockIdx.z % ngroups;
+    sample_dst = blockIdx.z / ngroups;
+    const uint32_t col0      = group * ncols_dst;
+    const uint32_t valid_cols = min((uint32_t) ncols_dst, ncols_dst_total - col0);
 
     const uint32_t sample_x    = fastdiv(sample_dst, sample_ratio);
     const uint32_t sample_y    = sample_dst;
@@ -602,11 +767,11 @@ static __global__ void mul_mat_vec_q(
 #pragma unroll
             for (int i = 0; i < rows_per_cuda_block; ++i) {
                 tmp[j][i] += vec_dot_q_cuda(
-                    vx, &y[j*stride_col_y + kby], kbx_offset + i*stride_row_x + kbx, kqs);
+                    vx, &y[(col0+j)*stride_col_y + kby], kbx_offset + i*stride_row_x + kbx, kqs);
                 if constexpr (has_fusion) {
                     if (use_gate) {
                         tmp_gate[j][i] += vec_dot_q_cuda(
-                            vgate, &y[j*stride_col_y + kby], kbx_offset + i*stride_row_x + kbx, kqs);
+                            vgate, &y[(col0+j)*stride_col_y + kby], kbx_offset + i*stride_row_x + kbx, kqs);
                     }
                 }
             }
@@ -658,7 +823,8 @@ static __global__ void mul_mat_vec_q(
                 }
             }
 
-            if (threadIdx.x == i && (rows_per_cuda_block == 1 || uint32_t(row0 + i) < stride_col_dst)) {
+            if (threadIdx.x == i && (rows_per_cuda_block == 1 || uint32_t(row0 + i) < stride_col_dst)
+                    && (uint32_t) j < valid_cols) {
                 float result = tmp[j][i];
                 if constexpr (has_fusion) {
                     if constexpr (type == GGML_TYPE_NVFP4) {
@@ -687,7 +853,7 @@ static __global__ void mul_mat_vec_q(
                         }
                     }
                 }
-                dst[j*stride_col_dst + i] = result;
+                dst[(col0+j)*stride_col_dst + i] = result;
             }
         }
     }
@@ -782,6 +948,61 @@ static std::pair<dim3, dim3> calc_launch_params(
     return {block_nums, block_dims};
 }
 
+// debug: host-side dispatch for the Q4_K weight-decode-reuse kernel above.
+// ids/fusion unsupported (GGML_MMVQ_Q4K_DECODE_ONCE call site in
+// ggml_cuda_mul_mat_vec_q() only reaches this for !ids, no fusion).
+static void mul_mat_vec_q4_K_decode_once_dispatch(
+        const void * vx, const void * vy, float * dst,
+        const int ncols_x, const int nrows_x, const int ncols_dst,
+        const int stride_row_x, const int stride_col_y, const int stride_col_dst,
+        const int nchannels_x, const int nchannels_y, const int nchannels_dst,
+        const int stride_channel_x, const int stride_channel_y, const int stride_channel_dst,
+        const int nsamples_x, const int nsamples_dst, const int stride_sample_x, const int stride_sample_y, const int stride_sample_dst,
+        cudaStream_t stream) {
+    GGML_UNUSED(nchannels_y);
+
+    GGML_ASSERT(ncols_dst >= 1 && ncols_dst <= 4);
+
+    const uint3 channel_ratio_fd = init_fastdiv_values(nchannels_dst / nchannels_x);
+    const uint3 sample_ratio_fd  = init_fastdiv_values(nsamples_dst  / nsamples_x);
+    const uint3 nchannels_y_fd   = make_uint3(0, 0, 0); // unused (no ids/MoE support in this path)
+
+    const int device       = ggml_cuda_get_device();
+    const int cc           = ggml_cuda_info().devices[device].cc;
+    const int warp_size    = ggml_cuda_info().devices[device].warp_size;
+    const mmvq_parameter_table_id table_id = get_device_table_id(cc);
+
+    const auto dims = calc_launch_params<GGML_TYPE_Q4_K>(ncols_dst, nrows_x, nchannels_dst, nsamples_dst, warp_size, table_id);
+    const ggml_cuda_kernel_launch_params launch_params = ggml_cuda_kernel_launch_params(dims.first, dims.second, 0, stream);
+
+    switch (ncols_dst) {
+        case 1:
+            ggml_cuda_kernel_launch(mul_mat_vec_q4_K_decode_once<1>, launch_params,
+                vx, vy, dst, ncols_x, nchannels_y_fd, stride_row_x, stride_col_y, stride_col_dst,
+                channel_ratio_fd, stride_channel_x, stride_channel_y, stride_channel_dst,
+                sample_ratio_fd, stride_sample_x, stride_sample_y, stride_sample_dst);
+            break;
+        case 2:
+            ggml_cuda_kernel_launch(mul_mat_vec_q4_K_decode_once<2>, launch_params,
+                vx, vy, dst, ncols_x, nchannels_y_fd, stride_row_x, stride_col_y, stride_col_dst,
+                channel_ratio_fd, stride_channel_x, stride_channel_y, stride_channel_dst,
+                sample_ratio_fd, stride_sample_x, stride_sample_y, stride_sample_dst);
+            break;
+        case 3:
+            ggml_cuda_kernel_launch(mul_mat_vec_q4_K_decode_once<3>, launch_params,
+                vx, vy, dst, ncols_x, nchannels_y_fd, stride_row_x, stride_col_y, stride_col_dst,
+                channel_ratio_fd, stride_channel_x, stride_channel_y, stride_channel_dst,
+                sample_ratio_fd, stride_sample_x, stride_sample_y, stride_sample_dst);
+            break;
+        case 4:
+            ggml_cuda_kernel_launch(mul_mat_vec_q4_K_decode_once<4>, launch_params,
+                vx, vy, dst, ncols_x, nchannels_y_fd, stride_row_x, stride_col_y, stride_col_dst,
+                channel_ratio_fd, stride_channel_x, stride_channel_y, stride_channel_dst,
+                sample_ratio_fd, stride_sample_x, stride_sample_y, stride_sample_dst);
+            break;
+    }
+}
+
 template<ggml_type type, int c_ncols_dst, bool small_k = false>
 static void mul_mat_vec_q_switch_fusion(
         const void * vx, const void * vy, const int32_t * ids, const ggml_cuda_mm_fusion_args_device fusion, float * dst,
@@ -790,7 +1011,11 @@ static void mul_mat_vec_q_switch_fusion(
         const uint32_t stride_channel_y, const uint32_t stride_channel_dst, const uint3 sample_ratio,
         const uint32_t stride_sample_x, const uint32_t stride_sample_y, const uint32_t stride_sample_dst,
         const dim3 & block_nums, const dim3 & block_dims, const int nbytes_shared,
-        const uint32_t ids_stride, cudaStream_t stream) {
+        const uint32_t ids_stride, cudaStream_t stream,
+        // debug: real batch size for the canonical fixed-tile dispatch (see
+        // mul_mat_vec_q). Defaults to c_ncols_dst, i.e. a no-op (ngroups==1)
+        // for every existing call site that doesn't pass this explicitly.
+        const uint32_t ncols_dst_total = (uint32_t) c_ncols_dst) {
 
     const bool has_fusion = fusion.gate != nullptr || fusion.x_bias != nullptr || fusion.gate_bias != nullptr ||
                             fusion.x_scale != nullptr || fusion.gate_scale != nullptr;
@@ -800,7 +1025,7 @@ static void mul_mat_vec_q_switch_fusion(
             ggml_cuda_kernel_launch(mul_mat_vec_q<type, c_ncols_dst, true, small_k>, launch_params,
                  vx, vy, ids, fusion, dst, ncols_x, nchannels_y, stride_row_x, stride_col_y, stride_col_dst,
                  channel_ratio, stride_channel_x, stride_channel_y, stride_channel_dst,
-                 sample_ratio, stride_sample_x, stride_sample_y, stride_sample_dst, ids_stride);
+                 sample_ratio, stride_sample_x, stride_sample_y, stride_sample_dst, ids_stride, ncols_dst_total);
             return;
         }
     }
@@ -811,7 +1036,7 @@ static void mul_mat_vec_q_switch_fusion(
     ggml_cuda_kernel_launch(mul_mat_vec_q<type, c_ncols_dst, false, small_k>, launch_params,
         vx, vy, ids, fusion, dst, ncols_x, nchannels_y, stride_row_x, stride_col_y, stride_col_dst,
         channel_ratio, stride_channel_x, stride_channel_y, stride_channel_dst,
-        sample_ratio, stride_sample_x, stride_sample_y, stride_sample_dst, ids_stride);
+        sample_ratio, stride_sample_x, stride_sample_y, stride_sample_dst, ids_stride, ncols_dst_total);
 }
 
 template <ggml_type type>
@@ -847,7 +1072,9 @@ static void mul_mat_vec_q_switch_ncols_dst(
         const int ids_stride, cudaStream_t stream) {
 
     GGML_ASSERT(ncols_x % ggml_blck_size(type) == 0);
-    GGML_ASSERT(ncols_dst <= MMVQ_MAX_BATCH_SIZE);
+    // debug: experimentally raised from MMVQ_MAX_BATCH_SIZE(=8) to 16 to test
+    // whether MMVQ itself is usable (and bit-exact) beyond its shipped cap.
+    GGML_ASSERT(ncols_dst <= 16);
 
     const uint3 nchannels_y_fd   = ids ? init_fastdiv_values(nchannels_y) : make_uint3(0, 0, 0);
     const uint3 channel_ratio_fd = ids ? make_uint3(0, 0, 0)              : init_fastdiv_values(nchannels_dst / nchannels_x);
@@ -909,6 +1136,34 @@ static void mul_mat_vec_q_switch_ncols_dst(
             stride_row_x, stride_col_y, stride_col_dst,
             stride_channel_x, stride_channel_y, stride_channel_dst,
             ncols_dst, ids_stride, warp_size, nchannels_dst, stream);
+        return;
+    }
+
+    // debug: canonical fixed-tile dispatch - always use the c_ncols_dst=4
+    // compiled kernel (same nwarps/reduction topology for every batch size),
+    // launching ceil(ncols_dst/4) column-groups via an expanded grid.z
+    // instead of looping separate launches (see mul_mat_vec_q kernel).
+    const bool has_fusion_top = fusion.gate != nullptr || fusion.x_bias != nullptr || fusion.gate_bias != nullptr ||
+                                fusion.x_scale != nullptr || fusion.gate_scale != nullptr;
+    if (!has_ids && !has_fusion_top && getenv("GGML_MMVQ_GROUPED")) {
+        constexpr int TILE = 4;
+        const int ngroups = (ncols_dst + TILE - 1) / TILE;
+        const bool use_small_k_grouped = should_use_small_k(TILE);
+        const std::pair<dim3, dim3> dims = calc_launch_params<type>(
+                TILE, nrows_x, nchannels_dst, nsamples_dst * ngroups, warp_size, table_id, use_small_k_grouped);
+        if (use_small_k_grouped) {
+            mul_mat_vec_q_switch_fusion<type, TILE, true>(
+                vx, vy, ids, fusion, dst, ncols_x, nchannels_y_fd, stride_row_x, stride_col_y, stride_col_dst,
+                channel_ratio_fd, stride_channel_x, stride_channel_y, stride_channel_dst, sample_ratio_fd,
+                stride_sample_x, stride_sample_y, stride_sample_dst, dims.first, dims.second, 0, ids_stride,
+                stream, (uint32_t) ncols_dst);
+        } else {
+            mul_mat_vec_q_switch_fusion<type, TILE>(
+                vx, vy, ids, fusion, dst, ncols_x, nchannels_y_fd, stride_row_x, stride_col_y, stride_col_dst,
+                channel_ratio_fd, stride_channel_x, stride_channel_y, stride_channel_dst, sample_ratio_fd,
+                stride_sample_x, stride_sample_y, stride_sample_dst, dims.first, dims.second, 0, ids_stride,
+                stream, (uint32_t) ncols_dst);
+        }
         return;
     }
 
@@ -991,6 +1246,33 @@ static void mul_mat_vec_q_switch_ncols_dst(
                  channel_ratio_fd, stride_channel_x, stride_channel_y, stride_channel_dst,
                  sample_ratio_fd, stride_sample_x, stride_sample_y, stride_sample_dst,
                  dims.first, dims.second, 0, ids_stride, stream);
+        } break;
+        // debug: experimental extension past the shipped MMVQ_MAX_BATCH_SIZE=8
+        // cap, to test whether MMVQ can be used bit-exactly for B=9..16 too
+        // (matching sequential decode's kernel family instead of switching to
+        // MMQ). The underlying kernel templates are already generic in
+        // ncols_dst, this switch was just never extended past 8 upstream.
+        case 9: case 10: case 11: case 12: case 13: case 14: case 15: case 16: {
+#define MMVQ_EXT_CASE(N) \
+            case N: { \
+                constexpr int c_ncols_dst = N; \
+                std::pair<dim3, dim3> dims = calc_launch_params<type>(c_ncols_dst, nrows_x, nchannels_dst, nsamples_dst, warp_size, table_id); \
+                mul_mat_vec_q_switch_fusion<type, c_ncols_dst>(vx, vy, ids, fusion, dst, ncols_x, nchannels_y_fd, stride_row_x, stride_col_y, stride_col_dst, \
+                     channel_ratio_fd, stride_channel_x, stride_channel_y, stride_channel_dst, \
+                     sample_ratio_fd, stride_sample_x, stride_sample_y, stride_sample_dst, \
+                     dims.first, dims.second, 0, ids_stride, stream); \
+            } break;
+            switch (ncols_dst) {
+                MMVQ_EXT_CASE(9)
+                MMVQ_EXT_CASE(10)
+                MMVQ_EXT_CASE(11)
+                MMVQ_EXT_CASE(12)
+                MMVQ_EXT_CASE(13)
+                MMVQ_EXT_CASE(14)
+                MMVQ_EXT_CASE(15)
+                MMVQ_EXT_CASE(16)
+            }
+#undef MMVQ_EXT_CASE
         } break;
         default:
             GGML_ABORT("fatal error");
@@ -1228,12 +1510,60 @@ void ggml_cuda_mul_mat_vec_q(
     }
 
     const int64_t ne10_padded = GGML_PAD(ne10, MATRIX_ROW_PADDING);
-    ggml_cuda_pool_alloc<char> src1_q8_1(ctx.pool(), ne13*ne12 * ne11*ne10_padded * sizeof(block_q8_1)/QK8_1);
+    // debug: canonical fixed-tile (GGML_MMVQ_GROUPED) dispatch reads column
+    // index up to ceil(ne11/4)*4 - 1 (the tail group is padded, not clipped,
+    // to keep the compute loop branch-free); allocate q8_1 buffer accordingly.
+    // Padding columns are never quantized (garbage) and never written to dst
+    // (masked by valid_cols in the kernel), so leaving them uninitialized is safe.
+    const bool mmvq_grouped = !ids && getenv("GGML_MMVQ_GROUPED");
+    const int64_t ne11_alloc = mmvq_grouped ? ((ne11 + 3) / 4) * 4 : ne11;
+    ggml_cuda_pool_alloc<char> src1_q8_1(ctx.pool(), ne13*ne12 * ne11_alloc*ne10_padded * sizeof(block_q8_1)/QK8_1);
     {
         const int64_t s11 = src1->nb[1] / ts_src1;
         const int64_t s12 = src1->nb[2] / ts_src1;
         const int64_t s13 = src1->nb[3] / ts_src1;
         quantize_row_q8_1_cuda(src1_d, nullptr, src1_q8_1.get(), src0->type, ne10, s11, s12, s13, ne10_padded, ne11, ne12, ne13, stream);
+    }
+
+    // debug: binary-search the batch-invariance question one stage further -
+    // dump the FP activation (pre-quantize) and the q8_1-quantized buffer
+    // (post-quantize, first block per column) for one target weight tensor,
+    // to see whether quantize_row_q8_1_cuda itself is B-dependent.
+    const char * mmvq_stage_path   = getenv("LLAMA_DUMP_MMVQ_STAGES");
+    const char * mmvq_stage_tensor = getenv("LLAMA_DUMP_MMVQ_TENSOR");
+    if (mmvq_stage_path && mmvq_stage_tensor && strcmp(src0->name, mmvq_stage_tensor) == 0 && ne12 == 1 && ne13 == 1) {
+        CUDA_CHECK(cudaStreamSynchronize(stream));
+
+        const int64_t s11_act = src1->nb[1] / ts_src1;
+        std::vector<float> host_act(ne10 * ne11);
+        for (int64_t col = 0; col < ne11; ++col) {
+            CUDA_CHECK(cudaMemcpy(host_act.data() + col*ne10, src1_d + col*s11_act, ne10*sizeof(float), cudaMemcpyDeviceToHost));
+        }
+
+        const int64_t blocks_per_col = ne10_padded / QK8_1;
+        std::vector<block_q8_1> host_q8(ne11 * blocks_per_col);
+        CUDA_CHECK(cudaMemcpy(host_q8.data(), src1_q8_1.get(), host_q8.size()*sizeof(block_q8_1), cudaMemcpyDeviceToHost));
+
+        FILE * f = fopen(mmvq_stage_path, "a");
+        if (f) {
+            for (int64_t col = 0; col < ne11; ++col) {
+                fprintf(f, "{\"stage\":\"fp_act\",\"ncols_dst\":%lld,\"col\":%lld,\"data\":[", (long long) ne11, (long long) col);
+                for (int64_t k = 0; k < ne10; ++k) {
+                    fprintf(f, "%s%.9g", k ? "," : "", host_act[col*ne10 + k]);
+                }
+                fprintf(f, "]}\n");
+
+                const block_q8_1 & b0 = host_q8[col * blocks_per_col]; // first block of this column
+                fprintf(f, "{\"stage\":\"q8_1\",\"ncols_dst\":%lld,\"col\":%lld,\"d\":%.9g,\"s\":%.9g,\"qs\":[",
+                        (long long) ne11, (long long) col,
+                        ggml_fp16_to_fp32(b0.GGML_COMMON_AGGR_S.d), ggml_fp16_to_fp32(b0.GGML_COMMON_AGGR_S.s));
+                for (int k = 0; k < QK8_1; ++k) {
+                    fprintf(f, "%s%d", k ? "," : "", (int) b0.qs[k]);
+                }
+                fprintf(f, "]}\n");
+            }
+            fclose(f);
+        }
     }
 
     const int64_t s01 = src0->nb[1] / ts_src0;
@@ -1258,11 +1588,79 @@ void ggml_cuda_mul_mat_vec_q(
 
     const int64_t ids_stride = ids ? ids->nb[1] / ggml_type_size(ids->type) : 0;
 
+    const bool dump_out = mmvq_stage_path && mmvq_stage_tensor && strcmp(src0->name, mmvq_stage_tensor) == 0 && ne12 == 1 && ne13 == 1;
+    const auto dump_mmvq_out = [&]() {
+        if (!dump_out) {
+            return;
+        }
+        CUDA_CHECK(cudaStreamSynchronize(stream));
+        const int64_t n_dump = std::min<int64_t>(64, ne01);
+        std::vector<float> host_out(n_dump);
+        FILE * f = fopen(mmvq_stage_path, "a");
+        if (!f) {
+            return;
+        }
+        for (int64_t col = 0; col < ncols_dst; ++col) {
+            CUDA_CHECK(cudaMemcpy(host_out.data(), dst_d + col*stride_col_dst, n_dump*sizeof(float), cudaMemcpyDeviceToHost));
+            fprintf(f, "{\"stage\":\"mmvq_out\",\"ncols_dst\":%lld,\"col\":%lld,\"data\":[", (long long) ncols_dst, (long long) col);
+            for (int64_t k = 0; k < n_dump; ++k) {
+                fprintf(f, "%s%.9g", k ? "," : "", host_out[k]);
+            }
+            fprintf(f, "]}\n");
+        }
+        fclose(f);
+    };
+
+    // debug: Q4_K weight-decode-reuse experiment. Chunks columns into groups
+    // of <=4 (same bit-exact-preserving topology as GGML_MMVQ_FORCE_NWARPS4 -
+    // every chunk stays in the nwarps=4 bucket), but each chunk is launched
+    // through mul_mat_vec_q4_K_decode_once instead of the generic per-column
+    // vec_dot_q4_K_q8_1 kernel. See mul_mat_vec_q4_K_decode_once above for the
+    // rationale and bench-decode-reuse-mmvq.cu for the standalone microbenchmark
+    // that measured this bit-exact vs the original with a 1.23-1.31x speedup
+    // at ncols_dst=3,4.
+    const bool mmvq_q4k_has_fusion = fusion_local.gate != nullptr || fusion_local.x_bias != nullptr ||
+        fusion_local.gate_bias != nullptr || fusion_local.x_scale != nullptr || fusion_local.gate_scale != nullptr;
+    if (!ids && !mmvq_q4k_has_fusion && src0->type == GGML_TYPE_Q4_K && getenv("GGML_MMVQ_Q4K_DECODE_ONCE")) {
+        for (int64_t col0 = 0; col0 < ncols_dst; col0 += 4) {
+            const int64_t chunk = std::min<int64_t>(4, ncols_dst - col0);
+            const void  * y_chunk = (const char *) src1_q8_1.get() + col0 * stride_col_y * sizeof(block_q8_1);
+            float       * d_chunk = dst_d + col0 * stride_col_dst;
+            mul_mat_vec_q4_K_decode_once_dispatch(
+                src0->data, y_chunk, d_chunk, ne00,
+                ne01,              (int) chunk,   s01, stride_col_y,     stride_col_dst,
+                ne02, nchannels_y, nchannels_dst, s02, stride_channel_y, stride_channel_dst,
+                ne03,              ne3,           s03, s13,              s3,               stream);
+        }
+        dump_mmvq_out();
+        return;
+    }
+
+    // debug: process columns in groups of <=4 so every mul_mat_vec_q launch
+    // stays in calc_nwarps' nwarps=4 bucket (cases 1..4), regardless of the
+    // real batch size - tests whether pinning MMVQ's internal warp count
+    // (not just the MMVQ/MMQ family choice) yields bit-exact results across B.
+    if (!ids && ncols_dst > 4 && getenv("GGML_MMVQ_FORCE_NWARPS4")) {
+        for (int64_t col0 = 0; col0 < ncols_dst; col0 += 4) {
+            const int64_t chunk = std::min<int64_t>(4, ncols_dst - col0);
+            const char * y_chunk = (const char *) src1_q8_1.get() + col0 * stride_col_y * sizeof(block_q8_1);
+            float       * d_chunk = dst_d + col0 * stride_col_dst;
+            mul_mat_vec_q_switch_type(
+                src0->data, src0->type, y_chunk, ids_d, fusion_local, d_chunk, ne00,
+                ne01,              chunk,         s01, stride_col_y,     stride_col_dst,
+                ne02, nchannels_y, nchannels_dst, s02, stride_channel_y, stride_channel_dst,
+                ne03,              ne3,           s03, s13,              s3,               ids_stride, stream);
+        }
+        dump_mmvq_out();
+        return;
+    }
+
     mul_mat_vec_q_switch_type(
         src0->data, src0->type, src1_q8_1.get(), ids_d, fusion_local, dst_d, ne00,
         ne01,              ncols_dst,     s01, stride_col_y,     stride_col_dst,
         ne02, nchannels_y, nchannels_dst, s02, stride_channel_y, stride_channel_dst,
         ne03,              ne3,           s03, s13,              s3,               ids_stride, stream);
+    dump_mmvq_out();
 }
 
 void ggml_cuda_op_mul_mat_vec_q(

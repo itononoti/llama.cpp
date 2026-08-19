@@ -5,6 +5,8 @@
 #include "vecdotq.cuh"
 
 #include <cstdint>
+#include <cstdio>
+#include <cstdlib>
 
 #define FATTN_KQ_STRIDE       256
 #define HALF_MAX_HALF         __float2half(65504.0f/2) // Use neg. of this instead of -INFINITY to initialize KQ max vals to avoid NaN upon subtraction.
@@ -1145,8 +1147,35 @@ void launch_fattn(
             blocks_num.x = nblocks_stream_k;
         }
 
+        // debug: force a fixed KV-split count per destination tile
+        // (s = blocks_num.x / ntiles_dst), instead of letting it vary
+        // discretely with ntiles_dst (and thus with Q->ne[1]) via the
+        // occupancy-driven rounding above. This is what must be pinned for
+        // batch-invariance, not blocks_num.x itself, since ntiles_dst scales
+        // with the query count and a fixed blocks_num.x gives a different
+        // (non-integer) split count per tile at different batch sizes.
+        if (const char * s_str = getenv("GGML_FA_FORCE_SPLIT_S")) {
+            blocks_num.x = atoi(s_str) * ntiles_dst;
+        }
+
         if (ntiles_dst % blocks_num.x != 0) { // Fixup is only needed if the SMs work on fractional tiles.
             dst_tmp_meta.alloc((size_t(blocks_num.x) * ncols * (2 + DV/2)));
+        }
+
+        // debug: log the stream-k grid-sizing decision, which depends on
+        // ntiles_dst (derived from Q->ne[1]) vs SM occupancy - the candidate
+        // for why q_ne1=10 and q_ne1=11 diverge even under the same ncols1.
+        if (const char * path = getenv("LLAMA_LOG_FA_GRID")) {
+            FILE * f = fopen(path, "a");
+            if (f) {
+                fprintf(f, "{\"q_ne1\":%d,\"ntiles_dst\":%d,\"ntiles_KV\":%d,\"nsm\":%d,\"max_blocks_per_sm\":%d,"
+                        "\"max_blocks\":%d,\"tiles_nwaves\":%d,\"tiles_eff_pct\":%d,\"use_stream_k\":%d,"
+                        "\"blocks_num_x\":%d}\n",
+                        (int) Q->ne[1], ntiles_dst, ntiles_KV, nsm, max_blocks_per_sm,
+                        max_blocks, tiles_nwaves, tiles_efficiency_percent, (int) use_stream_k,
+                        (int) blocks_num.x);
+                fclose(f);
+            }
         }
     } else {
         // parallel_blocks must not be larger than what the tensor size allows:

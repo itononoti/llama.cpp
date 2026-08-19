@@ -5,31 +5,57 @@
 #include "fattn-vec.cuh"
 #include "fattn.cuh"
 
+// debug: log the (DKQ, DV, ncols1, ncols2, Q->ne[1]) specialization actually
+// selected by the flash-attention dispatch, to LLAMA_LOG_FA_DISPATCH path.
+// Force GGML_FORCE_FA_NCOLS1=<n> to always take the ncols1=n branch (only
+// valid values for the running model/ncols2 are honored; used to test whether
+// pinning B=1 and B=2 to the SAME specialization makes kqv_out bit-exact.
+static void ggml_cuda_log_fa_dispatch(int DKQ, int DV, int ncols1, int ncols2, int64_t q_ne1) {
+    const char * path = getenv("LLAMA_LOG_FA_DISPATCH");
+    if (!path) {
+        return;
+    }
+    FILE * f = fopen(path, "a");
+    if (!f) {
+        return;
+    }
+    fprintf(f, "{\"DKQ\":%d,\"DV\":%d,\"ncols1\":%d,\"ncols2\":%d,\"q_ne1\":%lld}\n",
+            DKQ, DV, ncols1, ncols2, (long long) q_ne1);
+    fclose(f);
+}
+
 template <int DKQ, int DV, int ncols2>
 static void ggml_cuda_flash_attn_ext_mma_f16_switch_ncols1(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
     const int cc = ggml_cuda_info().devices[ggml_cuda_get_device()].cc;
     const ggml_tensor * Q = dst->src[0];
 
+    const char * forced_str = getenv("GGML_FORCE_FA_NCOLS1");
+    const int forced_ncols1 = forced_str ? atoi(forced_str) : 0;
+
     if constexpr (ncols2 <= 8) {
-        if (turing_mma_available(cc) && Q->ne[1] <= 8/ncols2) {
+        if (forced_ncols1 == 8/ncols2 || (!forced_ncols1 && turing_mma_available(cc) && Q->ne[1] <= 8/ncols2)) {
+            ggml_cuda_log_fa_dispatch(DKQ, DV, 8/ncols2, ncols2, Q->ne[1]);
             ggml_cuda_flash_attn_ext_mma_f16_case<DKQ, DV, 8/ncols2, ncols2>(ctx, dst);
             return;
         }
     }
 
     if constexpr (ncols2 <= 16) {
-        if (Q->ne[1] <= 16/ncols2) {
+        if (forced_ncols1 == 16/ncols2 || (!forced_ncols1 && Q->ne[1] <= 16/ncols2)) {
+            ggml_cuda_log_fa_dispatch(DKQ, DV, 16/ncols2, ncols2, Q->ne[1]);
             ggml_cuda_flash_attn_ext_mma_f16_case<DKQ, DV, 16/ncols2, ncols2>(ctx, dst);
             return;
         }
     }
 
-    if (Q->ne[1] <= 32/ncols2 || (GGML_CUDA_CC_IS_NVIDIA(cc) && ggml_cuda_highest_compiled_arch(cc) == GGML_CUDA_CC_TURING) ||
-            (GGML_CUDA_CC_IS_AMD(cc) && DKQ > 256)) {
+    if (forced_ncols1 == 32/ncols2 || (!forced_ncols1 && (Q->ne[1] <= 32/ncols2 || (GGML_CUDA_CC_IS_NVIDIA(cc) && ggml_cuda_highest_compiled_arch(cc) == GGML_CUDA_CC_TURING) ||
+            (GGML_CUDA_CC_IS_AMD(cc) && DKQ > 256)))) {
+        ggml_cuda_log_fa_dispatch(DKQ, DV, 32/ncols2, ncols2, Q->ne[1]);
         ggml_cuda_flash_attn_ext_mma_f16_case<DKQ, DV, 32/ncols2, ncols2>(ctx, dst);
         return;
     }
 
+    ggml_cuda_log_fa_dispatch(DKQ, DV, 64/ncols2, ncols2, Q->ne[1]);
     ggml_cuda_flash_attn_ext_mma_f16_case<DKQ, DV, 64/ncols2, ncols2>(ctx, dst);
 }
 

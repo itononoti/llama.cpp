@@ -7,13 +7,44 @@
 
 #include "ggml.h"
 
+#include "../src/llama-ext.h" // staging API: llama_get_ctx_other (used to tag TGT vs DFT logit dumps)
+
 #include <algorithm>
 #include <cctype>
 #include <climits>
 #include <cmath>
+#include <cstdio>
 #include <cstring>
 #include <unordered_map>
 #include <vector>
+
+// debug: dump top-10 raw logits to LLAMA_DUMP_TOPLOGITS path, tagged TGT (target ctx)
+// or DFT (draft/MTP ctx, identified via llama_get_ctx_other) - used to compare
+// MTP on/off logit divergence, see common_sampler_sample()
+static void common_dump_top_logits(llama_context * ctx, int idx, const llama_token_data_array & cur_p) {
+    const char * path = getenv("LLAMA_DUMP_TOPLOGITS");
+    if (!path) {
+        return;
+    }
+
+    std::vector<llama_token_data> sorted(cur_p.data, cur_p.data + cur_p.size);
+    const size_t top_n = std::min<size_t>(10, sorted.size());
+    std::partial_sort(sorted.begin(), sorted.begin() + top_n, sorted.end(),
+        [](const llama_token_data & a, const llama_token_data & b) { return a.logit > b.logit; });
+
+    const bool is_draft = llama_get_ctx_other(ctx) != nullptr;
+
+    FILE * f = fopen(path, "a");
+    if (!f) {
+        return;
+    }
+    fprintf(f, "{\"role\":\"%s\",\"idx\":%d,\"top\":[", is_draft ? "DFT" : "TGT", idx);
+    for (size_t i = 0; i < top_n; ++i) {
+        fprintf(f, "%s[%d,%.6f]", i ? "," : "", sorted[i].id, sorted[i].logit);
+    }
+    fprintf(f, "]}\n");
+    fclose(f);
+}
 
 // the ring buffer works similarly to std::deque, but with a fixed capacity
 // TODO: deduplicate with llama-impl.h
@@ -605,6 +636,8 @@ llama_token common_sampler_sample(struct common_sampler * gsmpl, struct llama_co
     auto & cur_p = gsmpl->cur_p; // initialized by set_logits
 
     gsmpl->set_logits(ctx, idx);
+
+    common_dump_top_logits(ctx, idx, cur_p);
 
     // Check if a backend sampler has already sampled a token in which case we
     // return that token id directly.

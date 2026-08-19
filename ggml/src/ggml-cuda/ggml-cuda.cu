@@ -86,6 +86,7 @@
 #include <cstdarg>
 #include <cstdio>
 #include <cstdlib>
+#include <set>
 #include <string>
 #include <vector>
 
@@ -1809,8 +1810,34 @@ static bool ggml_cuda_should_fuse_mul_mat_vec_q(const ggml_tensor * tensor) {
     return use_mul_mat_vec_q;
 }
 
+// debug: log which mul_mat kernel family gets dispatched, keyed by (tensor name,
+// batch size) so each combination is only logged once even though this function
+// runs on every decode. Enabled via GGML_LOG_MATMUL_DISPATCH=<path>.
+static void ggml_cuda_log_matmul_dispatch(const char * path, const ggml_tensor * src0, int64_t ne11, const char * kernel) {
+    static std::mutex mutex;
+    static std::set<std::string> seen;
+    static const bool dedup = getenv("GGML_LOG_MATMUL_NODEDUP") == nullptr;
+    std::lock_guard<std::mutex> lock(mutex);
+    if (dedup) {
+        char key[256];
+        snprintf(key, sizeof(key), "%s|%lld", src0->name, (long long) ne11);
+        if (!seen.insert(key).second) {
+            return;
+        }
+    }
+    FILE * f = fopen(path, "a");
+    if (!f) {
+        return;
+    }
+    fprintf(f, "{\"tensor\":\"%s\",\"src0_type\":\"%s\",\"ne11\":%lld,\"kernel\":\"%s\"}\n",
+            src0->name, ggml_type_name(src0->type), (long long) ne11, kernel);
+    fclose(f);
+}
+
 static void ggml_cuda_mul_mat(ggml_backend_cuda_context & ctx, const ggml_tensor * src0, const ggml_tensor * src1, ggml_tensor * dst) {
     GGML_TENSOR_BINARY_OP_LOCALS
+
+    const char * matmul_log_path = getenv("GGML_LOG_MATMUL_DISPATCH");
 
     const int32_t hint = ggml_get_op_params_i32(dst, 1);
     if (hint == GGML_HINT_SRC0_IS_HADAMARD && ggml_cuda_op_fwht(ctx, src1, dst)) {
@@ -1823,6 +1850,7 @@ static void ggml_cuda_mul_mat(ggml_backend_cuda_context & ctx, const ggml_tensor
     const bool bad_padding_clear = ggml_backend_buffer_get_usage(src0->buffer) == GGML_BACKEND_BUFFER_USAGE_COMPUTE
         && ggml_nbytes(src0) != ggml_backend_buffer_get_alloc_size(src0->buffer, src0) && src0->view_src;
     if (bad_padding_clear || src1->type != GGML_TYPE_F32 || dst->type != GGML_TYPE_F32) {
+        if (matmul_log_path) ggml_cuda_log_matmul_dispatch(matmul_log_path, src0, ne11, "cublas(early)");
         ggml_cuda_mul_mat_cublas(ctx, src0, src1, dst);
         return;
     }
@@ -1833,6 +1861,7 @@ static void ggml_cuda_mul_mat(ggml_backend_cuda_context & ctx, const ggml_tensor
     if (ggml_cuda_should_use_mmvf(src0->type, cc, src0->ne, src0->nb, ne11)) {
         // The custom F16 vector kernel can be used over batched cuBLAS GEMM.
         // But this is only faster for GPUs without tensor cores or with a thin src0 matrix (particularly KQV in attention)
+        if (matmul_log_path) ggml_cuda_log_matmul_dispatch(matmul_log_path, src0, ne11, "mmvf");
         ggml_cuda_mul_mat_vec_f(ctx, src0, src1, nullptr, dst);
         return;
     }
@@ -1847,21 +1876,39 @@ static void ggml_cuda_mul_mat(ggml_backend_cuda_context & ctx, const ggml_tensor
         dst_vec.nb[1] = dst_vec.nb[0]*ne11;
         dst_vec.nb[2] = dst_vec.nb[1];
         dst_vec.nb[3] = dst_vec.nb[1];
+        if (matmul_log_path) ggml_cuda_log_matmul_dispatch(matmul_log_path, src0, ne11, "mmvf(transposed)");
         ggml_cuda_mul_mat_vec_f(ctx, src1, src0, nullptr, &dst_vec);
         return;
     }
     if (ggml_cuda_should_use_mmf(src0->type, cc, warp_size, src0->ne, src0->nb, ne11, /*mul_mat_id =*/ false)) {
+        if (matmul_log_path) ggml_cuda_log_matmul_dispatch(matmul_log_path, src0, ne11, "mmf");
         ggml_cuda_mul_mat_f(ctx, src0, src1, nullptr, dst);
         return;
     }
-    if (ggml_cuda_should_use_mmvq(src0->type, cc, ne11)) {
+    // debug: force the MMQ path for quantized types by skipping the mmvq
+    // check entirely, so B<=8 (which should_use_mmvq would otherwise claim
+    // first) can be measured under MMQ for a controlled A/B comparison.
+    static const bool force_skip_mmvq = getenv("GGML_FORCE_SKIP_MMVQ") != nullptr;
+    // debug: GGML_MMVQ_MAX_BATCH overrides the built-in MMVQ_MAX_BATCH_SIZE=8
+    // threshold with a fixed, non-default crossover (e.g. 3, once latency
+    // measurement shows MMQ overtakes MMVQ earlier than the built-in default),
+    // so the same kernel family is used consistently on both sides of it.
+    static const char * mmvq_max_batch_str = getenv("GGML_MMVQ_MAX_BATCH");
+    static const int mmvq_max_batch_override = mmvq_max_batch_str ? atoi(mmvq_max_batch_str) : -1;
+    const bool use_mmvq = mmvq_max_batch_override >= 0
+        ? ne11 <= mmvq_max_batch_override
+        : ggml_cuda_should_use_mmvq(src0->type, cc, ne11);
+    if (!force_skip_mmvq && use_mmvq) {
+        if (matmul_log_path) ggml_cuda_log_matmul_dispatch(matmul_log_path, src0, ne11, "mmvq");
         ggml_cuda_mul_mat_vec_q(ctx, src0, src1, nullptr, dst);
         return;
     }
     if (ggml_cuda_should_use_mmq(src0->type, cc, ne11, /*n_experts =*/ 0)) {
+        if (matmul_log_path) ggml_cuda_log_matmul_dispatch(matmul_log_path, src0, ne11, "mmq");
         ggml_cuda_mul_mat_q(ctx, src0, src1, nullptr, dst);
         return;
     }
+    if (matmul_log_path) ggml_cuda_log_matmul_dispatch(matmul_log_path, src0, ne11, "cublas(fallback)");
     ggml_cuda_mul_mat_cublas(ctx, src0, src1, dst);
 }
 

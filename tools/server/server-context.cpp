@@ -19,6 +19,8 @@
 
 #include <algorithm>
 #include <cstddef>
+#include <cstdio>
+#include <cstdlib>
 #include <cinttypes>
 #include <exception>
 #include <memory>
@@ -36,6 +38,34 @@
 #endif
 
 using json = nlohmann::ordered_json;
+
+// debug: per-round MTP time breakdown (draft-gen / verify-decode / accept),
+// enabled via LLAMA_DUMP_MTP_ROUNDS=<path>. Built to source-of-truth account
+// where round time actually goes across n, after kernel-level MMVQ
+// microbenchmarks failed to predict real end-to-end MTP behavior (see
+// mtp-batch-invariance-report.md Part III / Stage 4). g_mtp_round_idx is
+// incremented once per drafting tick (see common_speculative_draft call
+// site below) and reused by the verify/accept dumps in the same tick, so
+// all three phase lines for one round share the same "round" value.
+static long g_mtp_round_idx = -1;
+// True only for decode() calls that belong to an active speculative-drafting
+// tick (set right after the `drafting` vector is finalized, below) - without
+// this, prompt-prefill decode() calls (which share the same call site) get
+// misattributed as "verify" phase, corrupting the round accounting with
+// giant prefill-sized batches that were never real MTP verification rounds.
+static bool g_mtp_tick_is_verify = false;
+static void mtp_round_dump(const char * phase, long round, double ms, int n1, int n2) {
+    const char * path = getenv("LLAMA_DUMP_MTP_ROUNDS");
+    if (!path) {
+        return;
+    }
+    FILE * f = fopen(path, "a");
+    if (!f) {
+        return;
+    }
+    fprintf(f, "{\"phase\":\"%s\",\"round\":%ld,\"ms\":%.4f,\"n1\":%d,\"n2\":%d}\n", phase, round, ms, n1, n2);
+    fclose(f);
+}
 
 constexpr int HTTP_POLLING_SECONDS = 1;
 
@@ -2946,11 +2976,26 @@ private:
             }
         });
 
+        g_mtp_tick_is_verify = !drafting.empty();
+
         // generate the actual drafts (if any)
         if (!drafting.empty()) {
+            const bool dump_mtp = getenv("LLAMA_DUMP_MTP_ROUNDS") != nullptr;
+            const int64_t t0_draft = dump_mtp ? ggml_time_us() : 0;
+
             queue_tasks.yield_to_queue([&]() {
                 common_speculative_draft(spec.get());
             });
+
+            if (dump_mtp) {
+                g_mtp_round_idx++;
+                int n_draft_total = 0;
+                for (const auto * s : drafting) {
+                    n_draft_total += (int) s->spec_draft.size();
+                }
+                mtp_round_dump("draft", g_mtp_round_idx, (ggml_time_us() - t0_draft) / 1000.0,
+                               n_draft_total, (int) drafting.size());
+            }
         }
 
         // make checkpoints if needed
@@ -3584,12 +3629,17 @@ private:
         // yield to the queue, so we can still handle metrics tasks while decoding
         // note: the sync is done here too, so that the wait is also covered by the yield
         int ret = 0;
+        const bool dump_mtp_verify = g_mtp_tick_is_verify && getenv("LLAMA_DUMP_MTP_ROUNDS") != nullptr;
+        const int64_t t0_verify = dump_mtp_verify ? ggml_time_us() : 0;
         queue_tasks.yield_to_queue([&]() {
             ret = llama_decode(ctx_tgt, batch_view);
-            if (ret == 0 && has_output) {
+            if (ret == 0 && (has_output || dump_mtp_verify)) {
                 llama_synchronize(ctx_tgt);
             }
         });
+        if (dump_mtp_verify) {
+            mtp_round_dump("verify", g_mtp_round_idx, (ggml_time_us() - t0_verify) / 1000.0, batch_view.n_tokens, 0);
+        }
 
         if (ret != 0) {
             {
@@ -3817,7 +3867,13 @@ private:
                 common_sampler_ptr smpl_save(common_sampler_clone(slot.smpl.get()));
 
                 GGML_ASSERT(slot.spec_i_batch.size() == n_draft + 1);
+                const bool dump_mtp_accept = getenv("LLAMA_DUMP_MTP_ROUNDS") != nullptr;
+                const int64_t t0_accept = dump_mtp_accept ? ggml_time_us() : 0;
                 auto accepted = common_sampler_sample_and_accept_n(slot.smpl.get(), slot.ctx_tgt, slot.spec_i_batch, slot.spec_draft);
+                if (dump_mtp_accept) {
+                    mtp_round_dump("accept", g_mtp_round_idx, (ggml_time_us() - t0_accept) / 1000.0,
+                                   (int) n_draft, (int) accepted.size() - 1);
+                }
                 slot.spec_i_batch.clear();
 
                 GGML_ASSERT(accepted.size() >= 1);

@@ -3,6 +3,8 @@
 #include "fit.h"
 #include "log.h"
 #include "llama.h"
+#include "ggml.h"
+#include "ggml-backend.h"
 
 #include <algorithm>
 #include <array>
@@ -14,11 +16,73 @@
 #include <cstring>
 #include <ctime>
 #include <fstream>
+#include <map>
 #include <mutex>
 #include <random>
 #include <sstream>
 #include <thread>
 #include <vector>
+
+// debug: dump full raw activations for specific named tensors (exact match,
+// e.g. "attn_norm-0", "Qcur-0") to LLAMA_DUMP_TENSORS path, one JSON line per
+// token-row per call - used to binary-search where B=1 vs B=2 first bit-diverge.
+static bool ppl_tensor_dump_cb(ggml_tensor * t, bool ask, void * user_data) {
+    (void) user_data;
+    static const char * path = getenv("LLAMA_DUMP_TENSORS");
+    if (!path) {
+        return false;
+    }
+    static std::vector<std::string> names;
+    if (names.empty()) {
+        const char * raw = getenv("LLAMA_DUMP_TENSORS_NAMES");
+        std::string s = raw ? raw : "attn_norm-0,Qcur-0";
+        size_t p = 0;
+        while (p < s.size()) {
+            size_t q = s.find(',', p);
+            if (q == std::string::npos) q = s.size();
+            names.push_back(s.substr(p, q - p));
+            p = q + 1;
+        }
+    }
+    bool matches = false;
+    for (const auto & n : names) {
+        if (n == t->name) { matches = true; break; }
+    }
+    if (ask) {
+        return matches;
+    }
+    if (!matches) {
+        return true;
+    }
+
+    static std::mutex mutex;
+    static std::map<std::string, int> call_counter;
+    std::lock_guard<std::mutex> lock(mutex);
+
+    const int64_t n_embd  = t->ne[0];
+    const int64_t n_tok   = t->ne[1];
+    std::vector<float> buf(n_embd * n_tok);
+    if (ggml_backend_buffer_is_host(t->buffer)) {
+        memcpy(buf.data(), t->data, buf.size() * sizeof(float));
+    } else {
+        ggml_backend_tensor_get(t, buf.data(), 0, buf.size() * sizeof(float));
+    }
+
+    const int call = call_counter[t->name]++;
+    FILE * f = fopen(path, "a");
+    if (f) {
+        for (int64_t row = 0; row < n_tok; ++row) {
+            fprintf(f, "{\"tensor\":\"%s\",\"call\":%d,\"row\":%lld,\"ne0\":%lld,\"data\":[",
+                    t->name, call, (long long) row, (long long) n_embd);
+            for (int64_t k = 0; k < n_embd; ++k) {
+                fprintf(f, "%s%.9g", k ? "," : "", buf[row * n_embd + k]);
+            }
+            fprintf(f, "]}\n");
+        }
+        fclose(f);
+    }
+    return true;
+}
 
 #if defined(_MSC_VER)
 #pragma warning(disable: 4244 4267) // possible loss of data
@@ -106,6 +170,41 @@ static double log_softmax(int n_vocab, const float * logits, uint16_t * log_prob
     return max_logit + log_sum_exp - logits[tok];
 }
 
+// debug: dump top-20 raw logits (+ exact full-vocab logZ) per teacher-forced
+// position to LLAMA_DUMP_PPL_TOPLOGITS path, for batch-size-vs-logit-fidelity
+// experiments (compare -b 1 vs -b N on the same token sequence).
+static void ppl_dump_top_logits(int pos, int n_vocab, const float * logits, int true_tok,
+                                 float true_logit, double true_log_softmax) {
+    static const char * path = getenv("LLAMA_DUMP_PPL_TOPLOGITS");
+    if (!path) {
+        return;
+    }
+    static std::mutex dump_mutex;
+
+    std::vector<std::pair<float, int>> scored(n_vocab);
+    for (int i = 0; i < n_vocab; ++i) {
+        scored[i] = {logits[i], i};
+    }
+    const size_t top_n = std::min<size_t>(20, scored.size());
+    std::partial_sort(scored.begin(), scored.begin() + top_n, scored.end(),
+        [](const auto & a, const auto & b) { return a.first > b.first; });
+
+    const double log_z = true_logit - true_log_softmax; // exact full-vocab normalizer
+
+    std::lock_guard<std::mutex> lock(dump_mutex);
+    FILE * f = fopen(path, "a");
+    if (!f) {
+        return;
+    }
+    fprintf(f, "{\"pos\":%d,\"log_z\":%.6f,\"true_tok\":%d,\"true_logit\":%.6f,\"top\":[",
+            pos, log_z, true_tok, true_logit);
+    for (size_t i = 0; i < top_n; ++i) {
+        fprintf(f, "%s[%d,%.6f]", i ? "," : "", scored[i].second, scored[i].first);
+    }
+    fprintf(f, "]}\n");
+    fclose(f);
+}
+
 static void process_logits(
     int n_vocab, const float * logits, const int * tokens, int n_token, std::vector<std::thread> & workers,
     double & nll, double & nll2, float * logit_history, float * prob_history
@@ -127,6 +226,8 @@ static void process_logits(
             const double v = -results.log_softmax;
             local_nll += v;
             local_nll2 += v*v;
+
+            ppl_dump_top_logits(i, n_vocab, logits + size_t(i)*n_vocab, tokens[i+1], results.logit, results.log_softmax);
 
             logit_history[i] = results.logit;
             prob_history[i]  = results.prob;
@@ -311,7 +412,10 @@ static results_perplexity perplexity_v2(llama_context * ctx, const common_params
 
     const int n_ctx = llama_n_ctx(ctx);
 
-    if (int(tokens.size()) < 2*n_ctx) {
+    // debug: the batch-size-vs-logit-fidelity experiment scores every token of a
+    // short teacher-forced sequence in a single chunk, so the usual 2x headroom
+    // requirement (needed for the "last half only" methodology) does not apply.
+    if (int(tokens.size()) < 2*n_ctx && !getenv("LLAMA_DUMP_PPL_TOPLOGITS")) {
         LOG_ERR("%s: you need at least %d tokens to evaluate perplexity with a context of %d\n",__func__,2*n_ctx,
                 n_ctx);
         LOG_ERR("%s: the data file you provided tokenizes to only %zu tokens\n",__func__,tokens.size());
@@ -477,7 +581,10 @@ static results_perplexity perplexity(llama_context * ctx, const common_params & 
     auto tim2 = std::chrono::high_resolution_clock::now();
     LOG_INF("%s: tokenization took %g ms\n",__func__,1e-3*std::chrono::duration_cast<std::chrono::microseconds>(tim2-tim1).count());
 
-    if (int(tokens.size()) < 2*n_ctx) {
+    // debug: the batch-size-vs-logit-fidelity experiment scores every token of a
+    // short teacher-forced sequence in a single chunk, so the usual 2x headroom
+    // requirement (needed for the "last half only" methodology) does not apply.
+    if (int(tokens.size()) < 2*n_ctx && !getenv("LLAMA_DUMP_PPL_TOPLOGITS")) {
         LOG_ERR("%s: you need at least %d tokens to evaluate perplexity with a context of %d\n",__func__,2*n_ctx,
                 n_ctx);
         LOG_ERR("%s: the data file you provided tokenizes to only %zu tokens\n",__func__,tokens.size());
@@ -501,13 +608,29 @@ static results_perplexity perplexity(llama_context * ctx, const common_params & 
     double nll = 0.0;
     double nll2 = 0.0;
 
-    const int num_batches = (n_ctx + n_batch - 1) / n_batch;
-    const int n_seq = std::max(1, n_batch / n_ctx);
+    // debug: LLAMA_PPL_REAL_BATCH decouples "how many real content tokens to
+    // group per verification round" from n_batch/n_ubatch (which must stay
+    // >= the padded *executed* batch size so the context has room for it).
+    // Positions/looping use real_batch; n_batch/pad_to size the physical batch.
+    const int real_batch = getenv("LLAMA_PPL_REAL_BATCH") ? atoi(getenv("LLAMA_PPL_REAL_BATCH")) : n_batch;
 
-    GGML_ASSERT(n_batch < n_ctx || n_batch % n_ctx == 0);
-    GGML_ASSERT(params.n_ctx == n_seq * n_ctx);
+    const int num_batches = (n_ctx + real_batch - 1) / real_batch;
+    const int n_seq = std::max(1, real_batch / n_ctx);
 
-    llama_batch batch = llama_batch_init(std::min(n_batch, n_ctx*n_seq), 0, 1);
+    GGML_ASSERT(real_batch < n_ctx || real_batch % n_ctx == 0);
+    // debug: LLAMA_PPL_PAD_TO/LLAMA_PPL_REAL_BATCH force params.n_parallel (and
+    // thus params.n_ctx) up to reserve a spare seq_id slot for padding, which
+    // invalidates this n_parallel-derived invariant; skip it in that case.
+    GGML_ASSERT(getenv("LLAMA_PPL_PAD_TO") || params.n_ctx == n_seq * n_ctx);
+
+    // debug: LLAMA_PPL_PAD_TO pads every verification batch with dummy tokens
+    // (on a separate, unused seq_id so they don't pollute the real sequence's
+    // KV cache / attention) up to a fixed *executed* batch size, to test
+    // whether kernel dispatch reacts to raw token count alone.
+    const int pad_to = getenv("LLAMA_PPL_PAD_TO") ? atoi(getenv("LLAMA_PPL_PAD_TO")) : 0;
+    const int batch_capacity = std::max({std::min(n_batch, n_ctx*n_seq), pad_to, real_batch});
+
+    llama_batch batch = llama_batch_init(batch_capacity, 0, 1);
 
     std::vector<float> logits;
     if (num_batches > 1) {
@@ -539,7 +662,13 @@ static results_perplexity perplexity(llama_context * ctx, const common_params & 
     // Example, we have a context window of 512, we will compute perplexity for each of the
     // last 256 tokens.  Then, we split the input up into context window size chunks to
     // process the entire prompt.
-    const int first = n_ctx/2;
+    //
+    // debug: for the batch-size-vs-logit-fidelity experiment we want every token
+    // scored (not just the last half), so `first` is forced to 1 when the dump
+    // env var is set (only the very first token has no preceding context at all).
+    const int first = getenv("LLAMA_DUMP_PPL_TOPLOGITS") ? 1 : n_ctx/2;
+
+    int pad_pos = 0; // debug: running position counter for the padding pseudo-sequence (must stay consecutive)
 
     for (int i = 0; i < n_chunk; i += n_seq) {
         const int start =     i * n_ctx;
@@ -553,8 +682,8 @@ static results_perplexity perplexity(llama_context * ctx, const common_params & 
         llama_memory_clear(llama_get_memory(ctx), true);
 
         for (int j = 0; j < num_batches; ++j) {
-            const int batch_start = start + j * n_batch;
-            const int batch_size  = std::min(end - batch_start, n_batch);
+            const int batch_start = start + j * real_batch;
+            const int batch_size  = std::min(end - batch_start, real_batch);
 
             int n_outputs = 0;
 
@@ -573,7 +702,7 @@ static results_perplexity perplexity(llama_context * ctx, const common_params & 
                 for (int k = 0; k < batch_size; ++k) {
                     const int idx = seq*n_ctx + k;
                     batch.token   [idx]    = tokens[seq_start + k];
-                    batch.pos     [idx]    = j*n_batch + k;
+                    batch.pos     [idx]    = j*real_batch + k;
                     batch.n_seq_id[idx]    = 1;
                     batch.seq_id  [idx][0] = seq;
                     batch.logits  [idx]    = batch.pos[idx] >= first ? 1 : 0;
@@ -586,9 +715,40 @@ static results_perplexity perplexity(llama_context * ctx, const common_params & 
                 tokens[seq_start] = token_org;
             }
 
+            if (pad_to > batch.n_tokens) {
+                const int pad_seq_id = n_seq_batch; // unused by any real sequence in this batch
+                while (batch.n_tokens < pad_to) {
+                    const int idx = batch.n_tokens;
+                    batch.token   [idx]    = 0; // content is irrelevant, never read back
+                    batch.pos     [idx]    = pad_pos++; // must stay consecutive across rounds
+                    batch.n_seq_id[idx]    = 1;
+                    batch.seq_id  [idx][0] = pad_seq_id;
+                    batch.logits  [idx]    = 0;
+                    batch.n_tokens++;
+                }
+            }
+
+            const char * timing_path = getenv("LLAMA_DUMP_PPL_TIMING");
+            const auto decode_t0 = timing_path ? std::chrono::high_resolution_clock::now()
+                                                : std::chrono::high_resolution_clock::time_point{};
+
             if (llama_decode(ctx, batch)) {
                 LOG_INF("%s : failed to decode\n", __func__);
                 return {tokens, -1, logit_history, prob_history};
+            }
+
+            if (timing_path) {
+                // debug: per-llama_decode() wall-clock latency vs actual batch
+                // token count, for the verification-batch-size-vs-latency sweep.
+                // llama_synchronize() ensures GPU work is fully accounted for.
+                llama_synchronize(ctx);
+                const double ms = std::chrono::duration<double, std::milli>(
+                    std::chrono::high_resolution_clock::now() - decode_t0).count();
+                FILE * tf = fopen(timing_path, "a");
+                if (tf) {
+                    fprintf(tf, "{\"batch_n_tokens\":%d,\"ms\":%.4f}\n", batch.n_tokens, ms);
+                    fclose(tf);
+                }
             }
 
             if (num_batches > 1 && n_outputs > 0) {
@@ -2034,6 +2194,12 @@ int llama_perplexity(int argc, char ** argv) {
         params.kv_unified = true;
     } else { // Perplexity & KL divergence
         params.n_parallel = std::max(1, params.n_batch / n_ctx);
+        // debug: LLAMA_PPL_PAD_TO needs a spare seq_id slot for its dummy
+        // padding tokens, which the batch/ctx-size-derived n_parallel above
+        // does not reserve on its own.
+        if (getenv("LLAMA_PPL_PAD_TO")) {
+            params.n_parallel = std::max(2, params.n_parallel);
+        }
     }
     params.n_ctx = params.n_parallel * n_ctx;
     params.n_batch = std::min(params.n_batch, params.n_ctx);
@@ -2046,6 +2212,12 @@ int llama_perplexity(int argc, char ** argv) {
 
     llama_backend_init();
     llama_numa_init(params.numa);
+
+    if (getenv("LLAMA_DUMP_TENSORS")) {
+        params.cb_eval = ppl_tensor_dump_cb;
+        params.cb_eval_user_data = nullptr;
+        params.warmup = false; // keep the dump free of the internal warmup pass's tensors
+    }
 
     // load the model and apply lora adapter, if any
     auto llama_init = common_init_from_params(params);
