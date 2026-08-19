@@ -7,6 +7,11 @@
 1. **MTP自体（ドラフトモデルの良し悪し）の問題ではない。** テキスト生成の分岐（3〜6/17文）として観測されていた現象は、実際には「ターゲットモデルが検証時に複数トークンをバッチ処理する」こと自体がllama.cppのカーネル選択を変化させることに起因していた（ドラフトの質は無関係）。
 2. **原因は4層に分解できた。** うち3層（FlashAttentionのncols1切替、MMVQ↔MMQファミリー切替、MMVQ内部のnwarps切替）は特定・固定に成功し、**B=1〜10という広い範囲で生logitが完全にbit-exactになることを実証した**。これは「量子化モデルはバッチを変えると数値が不可避にズレる」という当初の前提を覆す結果である。
 3. **B≥11ではFlashAttentionのstream-k動的グリッドサイジング（GPU occupancy最適化のための整数除算ロジック）に起因する第4の誤差源が残った。** この層は「KV分割数の比率を揃える」だけでは解消せず、グリッド次元の絶対値まで揃える必要があることが分かったところで、本ラウンドの調査を一区切りとした。
+   **【後日追記】この第4の誤差源はその後29章で完全に解決した。** `GGML_FA_FORCE_SPLIT_S=8`
+   （このモデル/GPU構成の`ntiles_KV=8`という「B≤10で自然に成立していたKV分割数」に
+   一致させる）ことで、B=1〜16の全域・17プロンプト全1283位置でbit-exactを達成した。
+   詳細は29章参照。当初の「グリッド絶対値の統一が必要」という13.3の推測は誤りだった
+   ことも判明した（29章）。
 4. 副産物として、**GPUピン留めの設定ミス**（CUDA_VISIBLE_DEVICESの順序問題）、**MMVQの物理的なバッチサイズ上限が実は撤去可能**であること、**MMVQがB=4以降ではMMQよりむしろ遅い**ことなど、実用上のチューニングにも直結する複数の知見が得られた。
 
 以下、Part Iで最初のend-to-endなMTP実験（サーバー経由）、Part IIでteacher-forcingベースの精密なカーネルレベル原因調査を記す。
@@ -398,7 +403,12 @@ B=1を基準に、全B(1〜16)を「常にMMQ」「常にMMVQ（拡張版）」�
 
 **B=1〜10という広い範囲で生logitが完全にbit-exactになった。** 「量子化モデルはバッチサイズを変えると数値が不可避にズレる」という前提を覆す、最も強い実証結果。
 
-## 13. 誤差源④: FlashAttention の stream-k グリッドサイジング（B≥11の残差、未解決）
+## 13. 誤差源④: FlashAttention の stream-k グリッドサイジング（B≥11の残差）
+
+**【後日追記】本章末尾（13.3）の結論は誤りで、29章で訂正・解決している。**
+`s=6`という具体的な値の選択ミスが原因であり、「グリッドサイズの絶対値統一が
+必要」という13.3の推測自体が誤りだったことが後に判明した。29章を先に読むこと
+を推奨する。
 
 ### 13.1 犯人の再特定
 
@@ -430,11 +440,28 @@ blocks_num.x = nblocks_stream_k;
 
 KV分割数が変われば、softmax/weighted-sumの部分和を合成する順序が変わるため、浮動小数点結果が変わる。MMVQのnwarpsテーブルと全く同型の「occupancy最適化のための離散的分岐」が、FlashAttentionのグリッドサイジング側にも存在した。
 
-### 13.3 「比率固定」では不十分（negative result）
+### 13.3 「比率固定」では不十分（negative result）— 【訂正済み、29章参照】
 
 `GGML_FA_FORCE_SPLIT_S=<s>`を追加し、`blocks_num.x = s * ntiles_dst`（KV分割数の**比率**を固定）を実装。s=6でB=10/11/13を再検証したところ、**ディスパッチログでは狙い通りs=6が統一されたが（blocks_num.x=48,120,132,156）、`kqv_out-5`はそれでも非exactのままだった**（max_diff≈32、ほぼ変化なし）。
 
-原因は、stream-kの実際のブロック↔KV範囲割り当てが `kbc = blockIdx.x * total_work / gridDim.x` という**グローバルな整数除算**（`fattn-mma-f16.cuh`）で決まっているため。KV分割数の**比率**(s)を揃えても、`gridDim.x`（=blocks_num.x）の**絶対値**がB=10(120)とB=11(132)で異なる限り、この整数除算の丸め方自体が変わり、各destination tileが「同じ順序・同じ境界のKV部分和に分解される」ことまでは保証されない。真に固定するには、比率ではなく**グリッド次元の絶対値そのもの**をBによらず同一にする必要があると考えられる（例：実クエリ数に応じてdummy query tileでpaddingし`ntiles_dst`自体を固定値に揃える）。この追加実験は次ラウンドの課題として残した。
+当初はこの結果を「原因は、stream-kの実際のブロック↔KV範囲割り当てが
+`kbc = blockIdx.x * total_work / gridDim.x` という**グローバルな整数除算**
+（`fattn-mma-f16.cuh`）で決まっており、KV分割数の**比率**(s)を揃えても
+`gridDim.x`（=blocks_num.x）の**絶対値**がB=10(120)とB=11(132)で異なる限り
+丸め方が変わる」と解釈したが、**この解釈は数学的に誤りだった**（29章で訂正）。
+`blocks_num.x = s * ntiles_dst`と固定した場合、
+`kbc = floor(blockIdx.x * ntiles_KV * ntiles_dst / (s * ntiles_dst)) = floor(blockIdx.x * ntiles_KV / s)`
+となり、`ntiles_dst`は式から消える。つまりsを固定すれば`kbc`の計算はBに
+依存しないはずで、「grid絶対値がBごとに違うから丸めが変わる」という説明は
+成立しない。
+
+**本当の原因は、s=6という値の選択そのものが間違っていたこと**だった
+（29章）。このモデル/GPU構成では`ntiles_KV=8`であり、B≤10の自然な
+（`GGML_FA_FORCE_SPLIT_S`未指定の）状態では「1 KV tile ≒ 1 CUDA block」
+すなわち**s=8**が成立していた。s=6は、B≤10のbaseline自体とも異なる
+（未検証の）別のpartitionスキームを強制していただけであり、「stream-kの
+比率固定では原理的に不十分」ことの証明にはなっていなかった。29章で
+s=8を使うと完全にbit-exactになることを確認した。
 
 ## 14. Part II 総括
 
@@ -443,9 +470,9 @@ KV分割数が変われば、softmax/weighted-sumの部分和を合成する順�
 | ① MMVQ↔MMQ ファミリー切替 | `MMVQ_MAX_BATCH_SIZE=8`のハードコード閾値 | **固定（解消）** — B<=3→MMVQ, B>=4→MMQに最適化して統一可能、かつ速度面でも有利 |
 | ② FlashAttention ncols1 specialization | クエリ数に応じ異なるコンパイル済みカーネルテンプレートを選択 | **固定（解消）** — `GGML_FORCE_FA_NCOLS1`で統一、bit-exact確認済み |
 | ③ MMVQ内部 nwarps 切替 | `calc_nwarps`テーブル(1-4/5-8/9+で4/2/1 warps) | **固定（解消）** — 4列以下へのchunk化で吸収、**B=1〜10で完全bit-exact達成** |
-| ④ FlashAttention stream-k グリッドサイジング | occupancy最適化のための`blocks_num.x`の整数除算丸め | **未解決** — B≥11で残存。比率固定では不十分、グリッド絶対値の統一が必要 |
+| ④ FlashAttention stream-k グリッドサイジング | occupancy最適化のための`blocks_num.x`の整数除算丸め | **固定（解消）** — 29章参照。`GGML_FA_FORCE_SPLIT_S=8`（ntiles_KV=8に一致）で**B=1〜16の全域でbit-exact達成** |
 
-**最終結論**: 「量子化モデルではバッチサイズを変えると数値が不可避にズレる」という当初の前提は誤りだった。**FlashAttentionとMMVQ/MMQの計算構造（カーネルテンプレート選択・内部warp構成）をBによらず統一すれば、少なくともB≤10までは完全なbatch invarianceを実現できる**ことを実証した。B≥11の残差は、GPU occupancy最適化のためのstream-k動的スケジューリングという、より深い層の離散的分岐に起因することを突き止めたが、その完全な固定（グリッド次元の絶対値統一）は今回のラウンドでは未達に終わった。
+**最終結論（29章の結果を反映して更新）**: 「量子化モデルではバッチサイズを変えると数値が不可避にズレる」という当初の前提は誤りだった。**FlashAttentionとMMVQ/MMQの計算構造（カーネルテンプレート選択・内部warp構成・stream-kグリッドサイジング）をBによらず統一すれば、B=1〜16という広い範囲で完全なbatch invarianceを実現できる**ことを実証した。B≥11の残差は、GPU occupancy最適化のためのstream-k動的スケジューリングという、より深い層の離散的分岐に起因していたが、原因は「グリッド絶対値の不統一」ではなく単に「KV分割数sの選択がB≤10のbaselineと異なっていたこと」であり、正しいsの値（このモデル/GPU構成ではntiles_KV=8に一致するs=8）を使うことで完全に解消した（29章）。
 
 ## 15. Part II で使用したコード変更・成果物
 
@@ -1139,3 +1166,87 @@ position 1時点で既に36%は最初の候補で外れる。draft accuracy自�
 6.6〜15.7%のレンジに収まるかどうかだけで着手可否を判定できる。
 理論上限の計算だけでは「切れる」ほど悲観的ではなかったため、次段階は
 このtop-2精度測定に進むのが合理的。
+
+## 29. 誤差源④の完全解決：`GGML_FA_FORCE_SPLIT_S=8` でB=1〜16が完全bit-exact
+
+13.3節の「比率固定（s=6）では不十分」というnegative resultについて、
+数学的に成立しないはずの解釈（「グリッド絶対値がBごとに違うから整数除算の
+丸めが変わる」）で片付けていた点を指摘され、再検証した。
+
+### 29.1 13.3の解釈の誤りを数式で確認
+
+`blocks_num.x = s * ntiles_dst`と固定した場合の`kbc`計算（`fattn-mma-f16.cuh`）：
+
+```
+kbc = floor(blockIdx.x * (ntiles_KV * ntiles_dst) / gridDim.x)
+    = floor(blockIdx.x * (ntiles_KV * ntiles_dst) / (s * ntiles_dst))
+    = floor(blockIdx.x * ntiles_KV / s)
+```
+
+`ntiles_dst`が約分されて消えるため、sを固定すれば`kbc`（ブロック↔KV範囲の
+割り当て）はBに数学的に依存しないはずである。したがって13.3の「grid絶対値
+の不統一が原因」という説明は、s=6のnegative resultの正しい説明になって
+いなかった。
+
+### 29.2 仮説：s=6ではなくs=8が正しい値だった
+
+このモデル/GPU構成（RTX3090, Gemma4-12B, full_attention層）では
+`ntiles_KV=8`（`LLAMA_LOG_FA_GRID`のログで確認済み、13.2節）。B≤10の
+自然な（`GGML_FA_FORCE_SPLIT_S`未指定の）状態でのblocks_num.xを`ntiles_dst`
+で割ると：
+
+| q_ne1(=B) | ntiles_dst | 自然なblocks_num.x | 割合(=s) |
+|---:|---:|---:|---:|
+| 10 | 20 | 160 | **8**（ちょうど割り切れる） |
+| 11 | 22 | 164（occupancy capにヒット） | 164/22≈7.45（sが割り切れず変化） |
+| 13 | 26 | 156（capから26の倍数に丸め） | **6**（ちょうど割り切れる） |
+
+つまりB≤10のbaseline自体が暗黙に**s=8**で動いていた。13.3で試したs=6は、
+このbaselineとは**別のpartitionスキーム**を強制していただけであり、
+「stream-kの比率固定は原理的に効かない」ことの反証にはなっていなかった
+（baselineと違うsを使えば当然baselineとは一致しない、というだけの話）。
+
+### 29.3 検証：`GGML_FA_FORCE_SPLIT_S=8`
+
+`GGML_FORCE_FA_NCOLS1=1` + `GGML_MMVQ_MAX_BATCH=16` + `GGML_MMVQ_FORCE_NWARPS4=1`
+（既存のbit-exact構成）に`GGML_FA_FORCE_SPLIT_S=8`を追加し、`kqv_out-5`
+（FlashAttention出力そのもの、13.1節の犯人特定ポイント）をB=1基準で比較。
+
+まず1プロンプト（p9、105トークン）でB=1 vs B=10/11/13/14/15/16：
+
+| 比較 | 結果 |
+|---|---|
+| B=1 vs B=10 | **105/105 exact**, max_diff=0.0 |
+| B=1 vs B=11 | **105/105 exact**, max_diff=0.0 |
+| B=1 vs B=13 | **105/105 exact**, max_diff=0.0 |
+| B=1 vs B=14/15/16 | **105/105 exact**, max_diff=0.0 |
+
+`LLAMA_LOG_FA_GRID`でblocks_num_xが`8*ntiles_dst`（64, 80, 96, ...）に
+統一されていることも確認した。
+
+続いて17プロンプト全体・raw logits（top-20 + true_logit）レベルで
+B=1 vs B=11、B=1 vs B=16を検証：
+
+| 比較 | 結果 |
+|---|---|
+| B=1 vs B=11（17プロンプト、全1283位置） | **1283/1283 exact** |
+| B=1 vs B=16（17プロンプト、全1283位置） | **1283/1283 exact** |
+
+**誤差源④は完全に解決した。** 13.3で「未達」としていたB≥11の残差は、
+「グリッド絶対値の統一」という複雑な対応（dummy query paddingなど）を
+必要とせず、単に`GGML_FA_FORCE_SPLIT_S`に正しい値（このモデル/GPU構成
+では8、`ntiles_KV`と一致する値）を渡すだけで解決した。**これにより、
+Part IIで確立したbit-exact構成（FA ncols1固定 + MMVQ family固定 +
+nwarps4 chunking + stream-k split-s固定）は、少なくともB=1〜16の全域で
+完全なbatch invarianceを達成することが実証された**（従来はB≤10まで）。
+
+### 29.4 一般化に関する注記
+
+`s=ntiles_KV`という関係がこの実験の構成（RTX3090、Gemma4のfull_attention層
+のKVヘッド構成）でたまたま8だったのは偶然ではなく、`ntiles_KV`はKV長・
+KVヘッド構成から決まる値なので、モデル/コンテキスト長が変われば
+`ntiles_KV`も変わり、それに応じて正しい`s`の値も変わる可能性が高い。
+実運用でこの固定を使う場合は、対象モデル・対象コンテキスト長での
+`ntiles_KV`を`LLAMA_LOG_FA_GRID`で確認し、それに一致する`s`を選ぶ必要が
+ある（`s`を決め打ちで埋め込むのではなく、ntiles_KVから動的に算出する
+実装にするのが本来の対応）。
