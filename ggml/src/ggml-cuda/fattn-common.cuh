@@ -1125,26 +1125,46 @@ void launch_fattn(
         const int tiles_nwaves = (ntiles_dst + max_blocks - 1) / max_blocks;
         const int tiles_efficiency_percent = 100 * ntiles_dst / (max_blocks*tiles_nwaves);
 
-        const bool use_stream_k = cc >= GGML_CUDA_CC_ADA_LOVELACE || amd_wmma_available(cc) || tiles_efficiency_percent < 75;
+        // In batch-invariant mode, always take the stream-k (split-and-fixup) path below,
+        // regardless of tiles_efficiency_percent: that heuristic is a function of ntiles_dst
+        // (i.e. of the batch size), so leaving it in control of whether stream-k runs at all
+        // means a batch size whose ntiles_dst happens to cross the occupancy threshold can
+        // fall back to the single-block-per-tile path instead, which accumulates over the KV
+        // range in a different order than the B=1 baseline's stream-k path does.
+        const bool use_stream_k = ggml_cuda_batch_invariant(ctx)
+            || cc >= GGML_CUDA_CC_ADA_LOVELACE || amd_wmma_available(cc) || tiles_efficiency_percent < 75;
 
         blocks_num.x = ntiles_dst;
         blocks_num.y = 1;
         blocks_num.z = 1;
 
         if(use_stream_k) {
-            const int nblocks_stream_k_raw = std::min(max_blocks, ntiles_KV*ntiles_dst);
-            // Round down to a multiple of ntiles_dst so that each output tile gets the same number of blocks (avoids fixup).
-            // Only do this if the occupancy loss from rounding is acceptable.
-            const int nblocks_stream_k_rounded = (nblocks_stream_k_raw / ntiles_dst) * ntiles_dst;
-            const int max_efficiency_loss_percent = 5;
-            const int efficiency_loss_percent = nblocks_stream_k_rounded > 0
-                ? 100 * (nblocks_stream_k_raw - nblocks_stream_k_rounded) / nblocks_stream_k_raw
-                : 100;
-            const int nblocks_stream_k = efficiency_loss_percent <= max_efficiency_loss_percent
-                ? nblocks_stream_k_rounded
-                : nblocks_stream_k_raw;
+            if (ggml_cuda_batch_invariant(ctx)) {
+                // Launch the full logical grid (one block per (KV tile, dst tile)
+                // pair) instead of the occupancy-rounded subset below. blocks_num.x
+                // is always an exact multiple of ntiles_dst this way, so every dst
+                // tile gets the same, batch-size-independent number of KV-splits to
+                // combine in the fixup reduction; the occupancy-driven rounding
+                // otherwise picks a different split count per tile discretely as
+                // ntiles_dst (which scales with Q->ne[1]) crosses SM-occupancy
+                // thresholds. (`use_stream_k` itself is also pinned to true above, so this
+                // path is always the one taken in batch-invariant mode.)
+                blocks_num.x = ntiles_KV * ntiles_dst;
+            } else {
+                const int nblocks_stream_k_raw = std::min(max_blocks, ntiles_KV*ntiles_dst);
+                // Round down to a multiple of ntiles_dst so that each output tile gets the same number of blocks (avoids fixup).
+                // Only do this if the occupancy loss from rounding is acceptable.
+                const int nblocks_stream_k_rounded = (nblocks_stream_k_raw / ntiles_dst) * ntiles_dst;
+                const int max_efficiency_loss_percent = 5;
+                const int efficiency_loss_percent = nblocks_stream_k_rounded > 0
+                    ? 100 * (nblocks_stream_k_raw - nblocks_stream_k_rounded) / nblocks_stream_k_raw
+                    : 100;
+                const int nblocks_stream_k = efficiency_loss_percent <= max_efficiency_loss_percent
+                    ? nblocks_stream_k_rounded
+                    : nblocks_stream_k_raw;
 
-            blocks_num.x = nblocks_stream_k;
+                blocks_num.x = nblocks_stream_k;
+            }
         }
 
         // debug: force a fixed KV-split count per destination tile

@@ -1636,14 +1636,20 @@ void ggml_cuda_mul_mat_vec_q(
         return;
     }
 
-    // debug: process columns in groups of <=4 so every mul_mat_vec_q launch
-    // stays in calc_nwarps' nwarps=4 bucket (cases 1..4), regardless of the
-    // real batch size - tests whether pinning MMVQ's internal warp count
-    // (not just the MMVQ/MMQ family choice) yields bit-exact results across B.
-    if (!ids && ncols_dst > 4 && getenv("GGML_MMVQ_FORCE_NWARPS4")) {
+    // Cap every launch to <=4 destination columns: in batch-invariant mode
+    // (ggml_cuda_batch_invariant), or via the GGML_MMVQ_FORCE_NWARPS4 debug
+    // override. calc_nwarps() picks nwarps=4 for ncols_dst 1-4, but nwarps=2
+    // for 5-8 and nwarps=1 for 9+, which changes how partial sums across
+    // warps get combined. Splitting a larger batch into <=4-wide chunks keeps
+    // every chunk in the nwarps=4 bucket, so the result no longer depends on
+    // the real batch size (matches ggml_cuda_should_use_mmvq's ne11 <=
+    // MMVQ_MAX_BATCH_SIZE == 8 assumption of a single, size-independent
+    // reduction topology, which GGML_CUDA_BATCH_INVARIANT_MMVQ_MAX_BATCH == 16
+    // in ggml_cuda_mul_mat() otherwise violates for ncols_dst 9-16).
+    if (!ids && ncols_dst > 4 && (ggml_cuda_batch_invariant(ctx) || getenv("GGML_MMVQ_FORCE_NWARPS4"))) {
         for (int64_t col0 = 0; col0 < ncols_dst; col0 += 4) {
-            const int64_t chunk = std::min<int64_t>(4, ncols_dst - col0);
-            const char * y_chunk = (const char *) src1_q8_1.get() + col0 * stride_col_y * sizeof(block_q8_1);
+            const int64_t chunk   = std::min<int64_t>(4, ncols_dst - col0);
+            const char  * y_chunk = (const char *) src1_q8_1.get() + col0 * stride_col_y * sizeof(block_q8_1);
             float       * d_chunk = dst_d + col0 * stride_col_dst;
             mul_mat_vec_q_switch_type(
                 src0->data, src0->type, y_chunk, ids_d, fusion_local, d_chunk, ne00,

@@ -1895,9 +1895,15 @@ static void ggml_cuda_mul_mat(ggml_backend_cuda_context & ctx, const ggml_tensor
     // so the same kernel family is used consistently on both sides of it.
     static const char * mmvq_max_batch_str = getenv("GGML_MMVQ_MAX_BATCH");
     static const int mmvq_max_batch_override = mmvq_max_batch_str ? atoi(mmvq_max_batch_str) : -1;
-    const bool use_mmvq = mmvq_max_batch_override >= 0
-        ? ne11 <= mmvq_max_batch_override
-        : ggml_cuda_should_use_mmvq(src0->type, cc, ne11);
+    // In batch-invariant mode, always route quantized src0 through MMVQ (up to
+    // GGML_CUDA_BATCH_INVARIANT_MMVQ_MAX_BATCH) instead of letting MMVQ_MAX_BATCH_SIZE
+    // hand batches >8 off to MMQ: MMVQ and MMQ don't accumulate in the same order, so
+    // switching families based on batch size makes the result depend on batch size.
+    const bool use_mmvq = ggml_cuda_batch_invariant(ctx)
+        ? ggml_is_quantized(src0->type) && ne11 <= GGML_CUDA_BATCH_INVARIANT_MMVQ_MAX_BATCH
+        : mmvq_max_batch_override >= 0
+            ? ne11 <= mmvq_max_batch_override
+            : ggml_cuda_should_use_mmvq(src0->type, cc, ne11);
     if (!force_skip_mmvq && use_mmvq) {
         if (matmul_log_path) ggml_cuda_log_matmul_dispatch(matmul_log_path, src0, ne11, "mmvq");
         ggml_cuda_mul_mat_vec_q(ctx, src0, src1, nullptr, dst);
@@ -4672,6 +4678,13 @@ void ggml_backend_cuda_get_device_memory(int device, size_t * free, size_t * tot
     *total /= share_count;
 }
 
+// Looked up via ggml_backend_reg_get_proc_address(reg, "ggml_backend_set_batch_invariant"),
+// see ggml_cuda_batch_invariant() in common.cuh for what this changes and why.
+static void ggml_backend_cuda_set_batch_invariant(ggml_backend_t backend, bool batch_invariant) {
+    ggml_backend_cuda_context * cuda_ctx = (ggml_backend_cuda_context *) backend->context;
+    cuda_ctx->batch_invariant = batch_invariant;
+}
+
 bool ggml_backend_cuda_register_host_buffer(void * buffer, size_t size) {
     if (getenv("GGML_CUDA_REGISTER_HOST") == nullptr) {
         return false;
@@ -5521,6 +5534,9 @@ static void * ggml_backend_cuda_reg_get_proc_address(ggml_backend_reg_t reg, con
     }
     if (strcmp(name, "ggml_backend_unregister_host_buffer") == 0) {
         return (void *)ggml_backend_cuda_unregister_host_buffer;
+    }
+    if (strcmp(name, "ggml_backend_set_batch_invariant") == 0) {
+        return (void *)ggml_backend_cuda_set_batch_invariant;
     }
     if (strcmp(name, "ggml_backend_get_features") == 0) {
         return (void *)ggml_backend_cuda_get_features;

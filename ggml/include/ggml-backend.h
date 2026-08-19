@@ -217,6 +217,13 @@ extern "C" {
     typedef ggml_backend_buffer_type_t * (*ggml_backend_dev_get_extra_bufts_t)(ggml_backend_dev_t device);
     // Set the abort callback for the backend
     typedef void                         (*ggml_backend_set_abort_callback_t)(ggml_backend_t backend, ggml_abort_callback abort_callback, void * abort_callback_data);
+    // Opt this backend's kernel dispatch into (or out of) batch-size-independent numerics for the
+    // graphs it computes until called again, at some cost to throughput for large batches. Needed by
+    // callers (e.g. speculative-decoding verification) whose output must match what the same backend
+    // would compute for a batch size of 1, regardless of the batch size actually used. Not all
+    // backends implement this; those that don't ignore it (their dispatch may or may not already be
+    // batch-size invariant).
+    typedef void                         (*ggml_backend_set_batch_invariant_t)(ggml_backend_t backend, bool batch_invariant);
     // Get a list of feature flags supported by the backend (returns a NULL-terminated array)
     struct ggml_backend_feature {
         const char * name;

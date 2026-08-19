@@ -372,6 +372,11 @@ struct common_params_speculative {
     // used by Simple, MTP, Eagle3, etc. - all methods that require some kind of draft model
     common_params_speculative_draft draft;
 
+    // make the target model's verification decode reproduce what sequential, one-token-at-a-time
+    // decoding of the same tokens would have produced, at some throughput cost (see
+    // llama_set_batch_invariant()); off by default since most callers don't need it
+    bool batch_invariant = false;
+
     common_params_speculative_ngram_mod ngram_mod;
     common_params_speculative_ngram_map ngram_simple;
     common_params_speculative_ngram_map ngram_map_k;

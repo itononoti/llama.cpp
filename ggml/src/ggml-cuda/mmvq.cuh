@@ -2,6 +2,14 @@
 
 #define MMVQ_MAX_BATCH_SIZE 8 // Max. batch size for which to use MMVQ kernels.
 
+// Max. batch size for which MMVQ is used unconditionally (instead of MMQ) when
+// ggml_cuda_batch_invariant() is set. Columns beyond MMVQ_MAX_BATCH_SIZE are
+// handled via <=4-wide column-chunked launches (see ggml_cuda_mul_mat_vec_q())
+// so every launch keeps the same nwarps=4 reduction topology used for
+// ncols_dst<=4, instead of the nwarps=2/1 buckets calc_nwarps() would
+// otherwise pick for a single larger launch.
+#define GGML_CUDA_BATCH_INVARIANT_MMVQ_MAX_BATCH 16
+
 bool ggml_cuda_should_use_mmvq(enum ggml_type type, int cc, int64_t ne11);
 
 // Returns the maximum batch size for which MMVQ should be used for MUL_MAT_ID,

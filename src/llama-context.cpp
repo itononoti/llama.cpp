@@ -365,6 +365,11 @@ llama_context::llama_context(
                 if (ggml_backend_set_n_threads_fn) {
                     set_n_threads_fns.emplace_back(backend.get(), ggml_backend_set_n_threads_fn);
                 }
+
+                auto ggml_backend_set_batch_invariant_fn = (ggml_backend_set_batch_invariant_t) ggml_backend_reg_get_proc_address(reg, "ggml_backend_set_batch_invariant");
+                if (ggml_backend_set_batch_invariant_fn) {
+                    set_batch_invariant_fns.emplace_back(backend.get(), ggml_backend_set_batch_invariant_fn);
+                }
             }
         }
 
@@ -1204,6 +1209,14 @@ void llama_context::set_warmup(bool value) {
 
     // warmups are usually with small batches, so no need to reserve
     //sched_need_reserve = true;
+}
+
+void llama_context::set_batch_invariant(bool value) {
+    LLAMA_LOG_DEBUG("%s: value = %d\n", __func__, value);
+
+    for (const auto & set_batch_invariant_fn : set_batch_invariant_fns) {
+        set_batch_invariant_fn.second(set_batch_invariant_fn.first, value);
+    }
 }
 
 bool llama_context::set_sampler(llama_seq_id seq_id, llama_sampler * sampler) {
@@ -3718,6 +3731,10 @@ int32_t llama_n_threads_batch(llama_context * ctx) {
 
 void llama_set_abort_callback(llama_context * ctx, bool (*abort_callback)(void * data), void * abort_callback_data) {
     ctx->set_abort_callback(abort_callback, abort_callback_data);
+}
+
+void llama_set_batch_invariant(llama_context * ctx, bool batch_invariant) {
+    ctx->set_batch_invariant(batch_invariant);
 }
 
 void llama_set_embeddings(llama_context * ctx, bool embeddings) {
