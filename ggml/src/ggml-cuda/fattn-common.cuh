@@ -1130,19 +1130,35 @@ void launch_fattn(
         blocks_num.z = 1;
 
         if(use_stream_k) {
-            const int nblocks_stream_k_raw = std::min(max_blocks, ntiles_KV*ntiles_dst);
-            // Round down to a multiple of ntiles_dst so that each output tile gets the same number of blocks (avoids fixup).
-            // Only do this if the occupancy loss from rounding is acceptable.
-            const int nblocks_stream_k_rounded = (nblocks_stream_k_raw / ntiles_dst) * ntiles_dst;
-            const int max_efficiency_loss_percent = 5;
-            const int efficiency_loss_percent = nblocks_stream_k_rounded > 0
-                ? 100 * (nblocks_stream_k_raw - nblocks_stream_k_rounded) / nblocks_stream_k_raw
-                : 100;
-            const int nblocks_stream_k = efficiency_loss_percent <= max_efficiency_loss_percent
-                ? nblocks_stream_k_rounded
-                : nblocks_stream_k_raw;
+            if (ggml_cuda_batch_invariant()) {
+                // Launch the full logical grid (one block per (KV tile, dst tile)
+                // pair) instead of the occupancy-rounded subset below. blocks_num.x
+                // is always an exact multiple of ntiles_dst this way, so every dst
+                // tile gets the same, batch-size-independent number of KV-splits to
+                // combine in the fixup reduction; the occupancy-driven rounding
+                // otherwise picks a different split count per tile discretely as
+                // ntiles_dst (which scales with Q->ne[1]) crosses SM-occupancy
+                // thresholds. Caveat: this only pins the split count *within* the
+                // stream-k path; on hardware where `use_stream_k` above is not
+                // unconditionally true (i.e. below Ada Lovelace and without AMD
+                // wmma), that boolean itself is still derived from ntiles_dst and
+                // could in principle flip at large batch sizes.
+                blocks_num.x = ntiles_KV * ntiles_dst;
+            } else {
+                const int nblocks_stream_k_raw = std::min(max_blocks, ntiles_KV*ntiles_dst);
+                // Round down to a multiple of ntiles_dst so that each output tile gets the same number of blocks (avoids fixup).
+                // Only do this if the occupancy loss from rounding is acceptable.
+                const int nblocks_stream_k_rounded = (nblocks_stream_k_raw / ntiles_dst) * ntiles_dst;
+                const int max_efficiency_loss_percent = 5;
+                const int efficiency_loss_percent = nblocks_stream_k_rounded > 0
+                    ? 100 * (nblocks_stream_k_raw - nblocks_stream_k_rounded) / nblocks_stream_k_raw
+                    : 100;
+                const int nblocks_stream_k = efficiency_loss_percent <= max_efficiency_loss_percent
+                    ? nblocks_stream_k_rounded
+                    : nblocks_stream_k_raw;
 
-            blocks_num.x = nblocks_stream_k;
+                blocks_num.x = nblocks_stream_k;
+            }
         }
 
         if (ntiles_dst % blocks_num.x != 0) { // Fixup is only needed if the SMs work on fractional tiles.

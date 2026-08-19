@@ -1854,7 +1854,14 @@ static void ggml_cuda_mul_mat(ggml_backend_cuda_context & ctx, const ggml_tensor
         ggml_cuda_mul_mat_f(ctx, src0, src1, nullptr, dst);
         return;
     }
-    if (ggml_cuda_should_use_mmvq(src0->type, cc, ne11)) {
+    // In batch-invariant mode, always route quantized src0 through MMVQ (up to
+    // GGML_CUDA_BATCH_INVARIANT_MMVQ_MAX_BATCH) instead of letting MMVQ_MAX_BATCH_SIZE
+    // hand batches >8 off to MMQ: MMVQ and MMQ don't accumulate in the same order, so
+    // switching families based on batch size makes the result depend on batch size.
+    const bool use_mmvq = ggml_cuda_batch_invariant()
+        ? ggml_is_quantized(src0->type) && ne11 <= GGML_CUDA_BATCH_INVARIANT_MMVQ_MAX_BATCH
+        : ggml_cuda_should_use_mmvq(src0->type, cc, ne11);
+    if (use_mmvq) {
         ggml_cuda_mul_mat_vec_q(ctx, src0, src1, nullptr, dst);
         return;
     }

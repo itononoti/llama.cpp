@@ -107,6 +107,20 @@
 #define GGML_CUDA_CC_IS_QY2(cc)      (cc >= GGML_CUDA_CC_QY2 && cc < GGML_CUDA_CC_PH1)
 #define GGML_CUDA_CC_IS_PH1(cc)      (cc >= GGML_CUDA_CC_PH1)
 
+// When set, several kernel-family/specialization choices that normally vary
+// with the batch size (MMVQ vs. MMQ crossover, MMVQ's internal warp count,
+// FlashAttention's ncols1 specialization, and its stream-k KV-split grid
+// sizing) are instead pinned to the same choice the B=1 sequential-decode
+// path uses. This keeps raw logits bit-exact across verification batch sizes
+// (needed e.g. for speculative-decoding backends whose output must match a
+// B=1 baseline), at the cost of giving up the batch-size-adaptive kernel
+// selection's throughput for large batches. Off by default: no effect on
+// existing numerics or performance unless explicitly requested.
+static bool ggml_cuda_batch_invariant() {
+    static const bool value = getenv("GGML_CUDA_BATCH_INVARIANT") != nullptr;
+    return value;
+}
+
 #if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA) && CUDART_VERSION >= 11070
 #    define GGML_CUDA_USE_CUB
 #endif  // !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA) && CUDART_VERSION >= 11070
