@@ -1375,3 +1375,113 @@ s=8=ntiles_KVの場合、`floor(i·8/8) = i`（i=0..7）となり、各タイル
 ある。29章がs=8で達成したのは後者（baseline適合）であり、13.3のs=6実験は
 （再解析の結果）実は前者（相互適合）を達成していたが後者ではなかった、
 という位置づけが正確な整理になる。
+
+## 30. 本体PR向けの実装：per-context opt-in化と、そこで見つかった第5の誤差源
+
+29章までで確立したbit-exact構成を、本体（ggml-org/llama.cpp）へのPRとして
+出せる最小差分に絞り込む過程で、新たに1件のバグを発見・修正し、もう1件を
+未解決のまま持ち越した。
+
+### 30.1 設計：`GGML_CUDA_BATCH_INVARIANT`環境変数からper-context APIへ
+
+最初の実装は既存の個別デバッグ環境変数（`GGML_FORCE_FA_NCOLS1`,
+`GGML_MMVQ_FORCE_NWARPS4`, `GGML_MMVQ_MAX_BATCH`, `GGML_FA_FORCE_SPLIT_S`）を
+統合した単一の`GGML_CUDA_BATCH_INVARIANT`環境変数で①②③④全てを一括制御する
+形にした。しかしこれはプロセス全体に効くグローバルフラグであり、有効化すると
+**prefill（プロンプト処理の一括バッチ）まで巻き込んで**遅くなってしまう
+（本来bit-exactにしたいのはMTP検証decodeだけで、prefillは元の効率的な
+ルートのままでよい）。
+
+そこで`llama_set_abort_callback`/`llama_set_n_threads`と同型の設計に変更：
+
+- `ggml_backend_cuda_context`に`bool batch_invariant`フィールドを追加
+- `ggml_backend_set_batch_invariant(backend, bool)`を`ggml_backend_reg_get_proc_address()`
+  経由のバックエンド固有関数として公開（`ggml-backend.h`に型定義を追加するのみ、
+  vtable本体は変更しない、既存の`get_proc_address`拡張機構を利用）
+- `llama_set_batch_invariant(llama_context*, bool)`を`llama.h`の公開APIとして追加
+- `tools/server/server-context.cpp`の`decode()`が、`server_batch::token::is_prompt`
+  （既存のプロンプト/生成判別フィールド）を見て、**バッチ内の全トークンが
+  non-promptの場合だけ**`llama_set_batch_invariant(ctx_tgt, true)`で挟む
+- サーバー側にも`--spec-batch-invariant`（デフォルトOFF）フラグを追加し、
+  ユーザーが明示的に有効化しない限り既存の（bit-exactでない、しかし速い）
+  挙動のまま動く設計にした
+
+これにより「prefillは元のルート、MTP検証decodeだけbit-exactルート」を、
+環境変数なしで実現した。マルチスロット時に同一物理バッチにprefillトークンと
+生成トークンが混在するケースでは、安全側に倒して（`is_prompt`が1つでも
+trueなら）invariant化しない設計にしている。
+
+### 30.2 発見：誤差源④に第5の穴があった（`use_stream_k`判定自体のB依存性）
+
+上記のper-context化を検証する過程で、B=1とB=9で約1000トークンの
+teacher-forcingを行ったところ、**position 63から乖離する**ことを発見した
+（29章までの検証はいずれもB≤10・短い文脈のみで、1000トークン級の長い
+teacher-forcingは未実施だった）。
+
+一時的なグリッドサイジングログ（`launch_fattn`内に`ntiles_KV`,
+`ntiles_dst`, `use_stream_k`, `blocks_num.x`を出力）を仕込んで確認したところ、
+**B=9側で同一の`ntiles_dst`（=24）に対して`use_stream_k`が0と1の両方の値を
+取っていた**ことが判明した：
+
+```
+(DKQ=256, ntiles_KV=8, ntiles_dst=24, use_stream_k=0, blocks_num.x=24)  2394件
+(DKQ=256, ntiles_KV=8, ntiles_dst=24, use_stream_k=1, blocks_num.x=192) 2646件
+```
+
+29章までの修正（`GGML_FA_FORCE_SPLIT_S`ないし`blocks_num.x = ntiles_KV *
+ntiles_dst`）は、いずれも`if (use_stream_k) { ... }`の**内側**でしか
+`blocks_num.x`を固定していなかった。`use_stream_k`という**判定そのもの**
+（stream-k分割方式を使うか、1タイル1ブロックの分割なし方式を使うかという
+選択）は、Ada Lovelace未満・AMD wmma非対応のGPUでは
+`tiles_efficiency_percent`（`ntiles_dst`に依存）だけで決まっており、これは
+一切固定していなかった。B=1のbaselineは`ntiles_dst`が常に小さい
+（sliding層で8、full_attention層で2）ため`use_stream_k`は常にtrueだが、
+B=9のように`ntiles_dst`が大きくなるバッチでは、SM occupancy計算の結果次第で
+`use_stream_k`がfalseになることがあり、その場合は「1タイル1ブロックで
+KV全域を単一ブロック内ループで処理する」という、stream-k分割+fixup合成とは
+**全く異なる縮約順序**のコードパスに落ちる。同一`ntiles_dst`でも
+`use_stream_k`が0と1の両方観測されたのは、`tiles_efficiency_percent`の
+計算に使う`max_blocks_per_sm`（`cudaOccupancyMaxActiveBlocksPerMultiprocessor`
+の結果）が、同じ`ntiles_dst`を生成する**異なる(ncols1, ncols2)特殊化**間で
+異なるため（占有率はコンパイル済みカーネルごとのレジスタ/シェアードメモリ
+使用量に依存する）と推測される。
+
+**修正**：`use_stream_k`自体も`ggml_cuda_batch_invariant(ctx)`でtrueに
+固定した（`fattn-common.cuh`）。これにより誤差源④の修正が完全になり、
+B=1〜16・約1000トークンのteacher-forcingでraw logits・PPLとも完全一致を
+確認した（修正前はposition 63以降1022中959ポジションが乖離していた）。
+
+### 30.3 未解決：実サーバーMTP + thinking + 長文生成では依然として乖離する
+
+30.1・30.2の修正を適用した状態で、実際の`llama-server`（`--spec-type
+draft-mtp --spec-draft-n-max 8 --spec-batch-invariant`）を使い、Gemma-4の
+thinkingモードを有効にして1024トークン生成する実験を行ったところ、
+**MTP on/offの生成結果が依然として分岐する**ことを確認した（thinking
+オフ・短い生成では完全一致することは確認済み）。
+
+FlashAttention側（`launch_fattn`のグリッドサイジング）にログを仕込んで
+確認したところ、**実MTPセッションでは`use_stream_k`が常に1、
+`blocks_num.x`も常に`ntiles_KV * ntiles_dst`どおりで完全に一貫していた**
+（30.2の修正は正しく機能している）。
+
+一方、MMVQディスパッチ側（`ggml_cuda_mul_mat`の`use_mmvq`分岐）にログを
+仕込んだところ、ターゲットモデルの重み型（Q4_K, Q6_K）に対して、
+**`ne11`（検証バッチサイズ）が期待される最大ドラフト長+1（この実験では9）
+以外の値（1, 2, 4, 8, 12等）を取り、かつ`batch_invariant=0`のまま処理
+されている呼び出し**が多数存在することを発見した。`decode()`の
+`is_prompt`ベースの判定は理論上「非promptトークンのみのバッチなら必ず
+invariant化する」はずであり、これはMTPのparent/child slot機構
+（`server-context.cpp`に存在する`is_child`/`SLOT_STATE_DONE_PROMPT`等の
+先読み・木構造探索用の補助スロット機構、詳細未追跡）に由来する**別の
+`llama_decode()`呼び出し経路**が、`decode()`の`is_prompt`集計を経由していない
+か、あるいは経由していても何らかの理由でpromptトークン扱いになっている
+可能性が高い。原因の完全特定（child slotが積む各トークンの`is_prompt`
+フラグの実際の値を追跡する必要がある）はまだ行っていない。
+
+**現状のまとめ**：
+- 短い生成（∼200トークン）・非thinkingでは、実MTPサーバーでbit-exact
+  であることを確認済み（PR側のコミット履歴参照）。
+- 長い生成（1024トークン）・thinkingモードでは、30.2の修正後もなお
+  乖離が残る。原因はMMVQ側でparent/child slot関連の呼び出しが
+  `is_prompt`ゲートを経由していないことに絞り込んだが、根本原因の
+  特定と修正は次回以降の課題。
