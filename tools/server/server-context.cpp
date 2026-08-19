@@ -3581,15 +3581,15 @@ private:
             has_output |= batch.tokens[i].output;
         }
 
-        // A batch made up entirely of non-prompt tokens is either plain single-token
-        // generation (where batch invariance is a no-op) or a speculative-decoding
-        // verification batch (where it matters: verification must reproduce what
-        // sequential, one-token-at-a-time decoding of the same tokens would have
-        // produced, or accept/reject decisions - and thus the generated text - can
-        // depend on incidental batch-size-driven kernel choice). A batch that mixes in
-        // even one prompt token (e.g. from another slot's prefill sharing this physical
-        // batch) is left on the regular, faster path.
-        bool batch_invariant = batch_view.n_tokens > 0;
+        // --spec-batch-invariant opts in: a batch made up entirely of non-prompt tokens is
+        // either plain single-token generation (where batch invariance is a no-op) or a
+        // speculative-decoding verification batch (where it matters: verification must
+        // reproduce what sequential, one-token-at-a-time decoding of the same tokens would
+        // have produced, or accept/reject decisions - and thus the generated text - can
+        // depend on incidental batch-size-driven kernel choice, at some throughput cost).
+        // A batch that mixes in even one prompt token (e.g. from another slot's prefill
+        // sharing this physical batch) is left on the regular, faster path either way.
+        bool batch_invariant = params_base.speculative.batch_invariant && batch_view.n_tokens > 0;
         for (int i = off; batch_invariant && i < off + batch_view.n_tokens; ++i) {
             batch_invariant = !batch.tokens[i].is_prompt;
         }
