@@ -1130,7 +1130,7 @@ void launch_fattn(
         blocks_num.z = 1;
 
         if(use_stream_k) {
-            if (ggml_cuda_batch_invariant()) {
+            if (ggml_cuda_batch_invariant(ctx)) {
                 // Launch the full logical grid (one block per (KV tile, dst tile)
                 // pair) instead of the occupancy-rounded subset below. blocks_num.x
                 // is always an exact multiple of ntiles_dst this way, so every dst

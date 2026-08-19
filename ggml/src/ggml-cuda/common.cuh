@@ -107,7 +107,9 @@
 #define GGML_CUDA_CC_IS_QY2(cc)      (cc >= GGML_CUDA_CC_QY2 && cc < GGML_CUDA_CC_PH1)
 #define GGML_CUDA_CC_IS_PH1(cc)      (cc >= GGML_CUDA_CC_PH1)
 
-// When set, several kernel-family/specialization choices that normally vary
+struct ggml_backend_cuda_context;
+
+// When true, several kernel-family/specialization choices that normally vary
 // with the batch size (MMVQ vs. MMQ crossover, MMVQ's internal warp count,
 // FlashAttention's ncols1 specialization, and its stream-k KV-split grid
 // sizing) are instead pinned to the same choice the B=1 sequential-decode
@@ -115,11 +117,12 @@
 // (needed e.g. for speculative-decoding backends whose output must match a
 // B=1 baseline), at the cost of giving up the batch-size-adaptive kernel
 // selection's throughput for large batches. Off by default: no effect on
-// existing numerics or performance unless explicitly requested.
-static bool ggml_cuda_batch_invariant() {
-    static const bool value = getenv("GGML_CUDA_BATCH_INVARIANT") != nullptr;
-    return value;
-}
+// existing numerics or performance unless explicitly requested, either
+// per-context via ggml_backend_set_batch_invariant() (ctx.batch_invariant,
+// checked first so callers like speculative-decoding verification can opt in
+// without affecting other graphs run on the same backend) or process-wide via
+// GGML_CUDA_BATCH_INVARIANT.
+static bool ggml_cuda_batch_invariant(const ggml_backend_cuda_context & ctx);
 
 #if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA) && CUDART_VERSION >= 11070
 #    define GGML_CUDA_USE_CUB
@@ -1431,6 +1434,12 @@ struct ggml_backend_cuda_context {
     std::string name;
     cudaEvent_t copy_event = nullptr;
 
+    // See ggml_cuda_batch_invariant(). Per-context so callers (e.g. speculative-decoding
+    // verification) can opt only their own graph computes into batch-invariant dispatch,
+    // set via ggml_backend_set_batch_invariant() (looked up through
+    // ggml_backend_reg_get_proc_address(), see ggml_backend_cuda_reg_get_proc_address()).
+    bool batch_invariant = false;
+
     cudaStream_t streams[GGML_CUDA_MAX_DEVICES][GGML_CUDA_MAX_STREAMS] = { { nullptr } };
     cublasHandle_t cublas_handles[GGML_CUDA_MAX_DEVICES] = {nullptr};
 
@@ -1538,6 +1547,11 @@ struct ggml_backend_cuda_context {
         return pool(device);
     }
 };
+
+static bool ggml_cuda_batch_invariant(const ggml_backend_cuda_context & ctx) {
+    static const bool value_env = getenv("GGML_CUDA_BATCH_INVARIANT") != nullptr;
+    return ctx.batch_invariant || value_env;
+}
 
 struct ggml_cuda_mm_fusion_args_host {
     const ggml_tensor * x_bias = nullptr;

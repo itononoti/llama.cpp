@@ -15,7 +15,7 @@ static void ggml_cuda_flash_attn_ext_mma_f16_switch_ncols1(ggml_backend_cuda_con
     // below), regardless of Q->ne[1]. Each specialization is a separately
     // compiled kernel with its own reduction order, so letting Q->ne[1] pick
     // between them makes the result depend on the query/batch count.
-    const bool batch_invariant = ggml_cuda_batch_invariant();
+    const bool batch_invariant = ggml_cuda_batch_invariant(ctx);
 
     if constexpr (ncols2 <= 8) {
         if (turing_mma_available(cc) && (batch_invariant || Q->ne[1] <= 8/ncols2)) {

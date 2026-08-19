@@ -1268,7 +1268,7 @@ void ggml_cuda_mul_mat_vec_q(
     // MMVQ_MAX_BATCH_SIZE == 8 assumption of a single, size-independent
     // reduction topology, which GGML_CUDA_BATCH_INVARIANT_MMVQ_MAX_BATCH == 16
     // in ggml_cuda_mul_mat() otherwise violates for ncols_dst 9-16).
-    if (!ids && ncols_dst > 4 && ggml_cuda_batch_invariant()) {
+    if (!ids && ncols_dst > 4 && ggml_cuda_batch_invariant(ctx)) {
         for (int64_t col0 = 0; col0 < ncols_dst; col0 += 4) {
             const int64_t chunk   = std::min<int64_t>(4, ncols_dst - col0);
             const char  * y_chunk = (const char *) src1_q8_1.get() + col0 * stride_col_y * sizeof(block_q8_1);

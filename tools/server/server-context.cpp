@@ -3581,11 +3581,30 @@ private:
             has_output |= batch.tokens[i].output;
         }
 
+        // A batch made up entirely of non-prompt tokens is either plain single-token
+        // generation (where batch invariance is a no-op) or a speculative-decoding
+        // verification batch (where it matters: verification must reproduce what
+        // sequential, one-token-at-a-time decoding of the same tokens would have
+        // produced, or accept/reject decisions - and thus the generated text - can
+        // depend on incidental batch-size-driven kernel choice). A batch that mixes in
+        // even one prompt token (e.g. from another slot's prefill sharing this physical
+        // batch) is left on the regular, faster path.
+        bool batch_invariant = batch_view.n_tokens > 0;
+        for (int i = off; batch_invariant && i < off + batch_view.n_tokens; ++i) {
+            batch_invariant = !batch.tokens[i].is_prompt;
+        }
+
         // yield to the queue, so we can still handle metrics tasks while decoding
         // note: the sync is done here too, so that the wait is also covered by the yield
         int ret = 0;
         queue_tasks.yield_to_queue([&]() {
+            if (batch_invariant) {
+                llama_set_batch_invariant(ctx_tgt, true);
+            }
             ret = llama_decode(ctx_tgt, batch_view);
+            if (batch_invariant) {
+                llama_set_batch_invariant(ctx_tgt, false);
+            }
             if (ret == 0 && has_output) {
                 llama_synchronize(ctx_tgt);
             }
