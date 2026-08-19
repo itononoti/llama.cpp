@@ -1012,6 +1012,13 @@ extern "C" {
     // Set abort callback
     LLAMA_API void llama_set_abort_callback(struct llama_context * ctx, ggml_abort_callback abort_callback, void * abort_callback_data);
 
+    // Opt this context's backend(s) into (or out of) batch-size-independent numerics for
+    // llama_decode() calls made until this is called again, at some cost to throughput for
+    // large batches. Needed by callers (e.g. speculative-decoding verification) whose output
+    // must match what the same context would compute at batch size 1, regardless of the
+    // actual batch size decoded. No-op on backends that don't support it.
+    LLAMA_API void llama_set_batch_invariant(struct llama_context * ctx, bool batch_invariant);
+
     // Wait until all computations are finished
     // This is automatically done when using one of the functions below to obtain the computation results
     // and is not necessary to call it explicitly in most cases
